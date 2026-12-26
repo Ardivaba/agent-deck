@@ -539,7 +539,10 @@ impl App {
             Some(p) if p.asks_nobody && call.tool != "job_list" => {
                 "this pane's agent was started so that it never asks for permission. Jobs from another PC need one that asks"
             }
-            Some(p) => return self.together.link().tool(&p.spec.name, &call.tool, call.args, call.reply),
+            Some(p) => {
+                let name = p.spec.helper.as_ref().map_or_else(|| p.spec.name.clone(), |h| crate::helpers::name(h.number));
+                return self.together.link().tool(&name, &call.tool, call.args, call.reply);
+            }
         };
         let _ = call.reply.send(Err(refuse.into()));
     }
@@ -661,7 +664,8 @@ impl App {
             SESSION_REPORT => {
                 let id = get("session").as_str().filter(|id| resume::is_session_id(id)).ok_or("bad session id")?;
                 let pane = call.pane.and_then(|p| self.panes.get_mut(&p)).ok_or("no such pane")?;
-                if pane.spec.kind == Kind::Claude {
+                // A helper's conversation is the one it was started with; it can't name another as its own.
+                if pane.spec.kind == Kind::Claude && !(pane.spec.helper.is_some() && pane.spec.session.is_some()) {
                     pane.spec.session = Some(id.to_owned());
                 }
             }

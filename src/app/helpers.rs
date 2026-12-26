@@ -128,7 +128,7 @@ impl App {
     fn begin_job(&mut self, id: PaneId, job: &str, ctx: &egui::Context) {
         let Some(mut spec) = self.panes.get(&id).map(|p| p.spec.clone()) else { return };
         let Some(helper) = &mut spec.helper else { return };
-        let Some(words) = helper.words(job, &spec.name, &spec.cwd) else { return };
+        let Some(words) = helper.words(job, &spec.cwd) else { return };
         helper.job = Some(job.into());
         spec.session = None;
         self.add(spec, &Start::Say(None, words), ctx);
@@ -137,7 +137,7 @@ impl App {
     /// How a helper's pane goes on after the window was closed: in its conversation, and with its job if it had one.
     pub(super) fn helper_goes_on(&self, spec: &PaneSpec, start: Start) -> Start {
         let Some(helper) = &spec.helper else { return start };
-        let words = helper.job.as_deref().and_then(|j| helper.words(j, &spec.name, &spec.cwd));
+        let words = helper.job.as_deref().and_then(|j| helper.words(j, &spec.cwd));
         match (start, words) {
             (Start::Session(id), Some(words)) => Start::Say(Some(id), words),
             // Never "the latest one in this folder": that could be somebody else's.
@@ -152,7 +152,12 @@ impl App {
         let helper = |number| Helper { number, line: wish.line.clone(), job: None };
         for (id, number, make) in &there {
             if *make && let Some(mut spec) = self.panes.get(id).map(|p| p.spec.clone()) {
-                (spec.helper, spec.session) = (Some(helper(*number)), None);
+                // Nothing of what it was stays but its place and look: an agent may have opened and named it.
+                (spec.helper, spec.session, spec.cwd) = (Some(helper(*number)), None, wish.folder.clone());
+                (spec.kind, spec.name) = (Kind::Claude, helpers::name(*number));
+                if let Err(e) = std::fs::create_dir_all(spec.cwd.join(number.to_string())) {
+                    return self.say(format!("{}: {e}", spec.cwd.display()));
+                }
                 self.add(spec, &Start::Fresh, ctx);
             }
         }
@@ -226,6 +231,10 @@ impl App {
             // Everything scrolls but the buttons, so that they stay in reach in a small window.
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                 ui.label(RichText::new(format!("Start {} helpers?", question.wish.count)).size(17.0).strong());
+                for (_, number, make) in &mut question.there {
+                    let name = helpers::name(*number);
+                    ui.checkbox(make, format!("A pane called {name} is there already. Make it this helper: it starts afresh, and what runs in it ends"));
+                }
                 ui.label(format!(
                     "Each is a Claude on your own login, in a pane of its own. When a job from {other} waits, a free one is \
                      started afresh with these words, and nothing else is ever said to it:"
@@ -233,15 +242,12 @@ impl App {
                 Frame::new().fill(palette.bg).stroke(Stroke::new(1.0, mix(palette.bg, palette.fg, 0.3))).corner_radius(6).inner_margin(10).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(&question.wish.line).monospace().size(12.5)).wrap().selectable(true));
                 });
-                ui.colored_label(dim, "{job} is the job's number, {name} the pane's name, {folder} a folder of its own. The helpers keep these words, also if the file changes later.");
+                ui.colored_label(dim, "{job} is the job's number, {name} is Helper 1 and so on, {folder} a folder of its own. The helpers keep these words, also if the file changes later.");
                 ui.colored_label(dim, format!("They start in {}", question.wish.folder.display()));
                 ui.separator();
                 ui.label("They run in Claude's auto mode: they judge themselves what is safe to do on your PC, and don't ask you.");
                 ui.label("What they do counts against your own Claude limits, up to all of them at once, also while you are away. Without a job they use nothing.");
                 ui.label("To stop one, close its pane.");
-                for (_, number, make) in &mut question.there {
-                    ui.checkbox(make, format!("{} is there already. Make it one of these: it starts afresh, and a /loop of its own ends", helpers::name(*number)));
-                }
                 ui.separator();
                 ui.colored_label(dim, "Claude asks you in the first one whether you trust that folder; the others follow then. They come back by themselves whenever Agent Deck opens this workspace.");
             });

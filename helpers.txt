@@ -1,4 +1,4 @@
-# What each helper is told when a job for it waits. {job} is the job's number, {name} the pane's name,
+# What each helper is told when a job for it waits. {job} is the job's number, {name} is Helper 1 and so on,
 # {folder} a folder of its own.
 # You see it in full before the helpers are started; if you change it here later, click "Start helpers.bat" again.
 

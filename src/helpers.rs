@@ -78,11 +78,12 @@ pub fn tidy(text: &str) -> String {
 }
 
 impl Helper {
-    /// Its first words for a job. Only the job's number goes in, and that has one form only.
-    pub fn words(&self, job: &str, name: &str, folder: &Path) -> Option<String> {
+    /// Its first words for a job. Only the job's number goes in, and that has one form only. {name} is what the
+    /// helper is, not what its pane is called: agents may rename panes, and must not put words in here.
+    pub fn words(&self, job: &str, folder: &Path) -> Option<String> {
         id_from(job)?;
         let folder = folder.join(self.number.to_string()).display().to_string();
-        Some(tidy(&self.line.replace("{job}", job).replace("{name}", name).replace("{folder}", &folder)))
+        Some(tidy(&self.line.replace("{job}", job).replace("{name}", &name(self.number)).replace("{folder}", &folder)))
     }
 
     /// Claude's command for a helper: the user's own flags, but never one that lets it do anything unasked.
@@ -140,13 +141,11 @@ mod tests {
     #[test]
     fn a_line_is_one_line_and_holds_nothing_of_the_job_but_its_number() {
         let h = helper();
-        assert_eq!(h.words("one-20261226-201500-kwtz", "Helper 2", Path::new("f")).unwrap(), "Take one-20261226-201500-kwtz, Helper 2.");
+        assert_eq!(h.words("one-20261226-201500-kwtz", Path::new("f")).unwrap(), "Take one-20261226-201500-kwtz, Helper 2.");
         for evil in ["", "x & calc", "one-20261226-201500-kwtz\" & calc", "one-20261226-201500-KWTZ"] {
-            assert!(h.words(evil, "Helper 2", Path::new("f")).is_none(), "{evil}");
+            assert!(h.words(evil, Path::new("f")).is_none(), "{evil}");
         }
         assert_eq!(tidy("# a remark\n  Say \"hi\"\r\n and %PATH%\u{1b}[2J \\\\\n"), "Say 'hi' and PATH[2J");
-        // A pane's name can come from an agent.
-        assert_eq!(h.words("one-20261226-201500-kwtz", "a\" & calc \"", Path::new("f")).unwrap(), "Take one-20261226-201500-kwtz, a' & calc '.");
     }
 
     #[test]
