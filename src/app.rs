@@ -165,6 +165,8 @@ pub struct App {
     folder_dialog: Option<Receiver<Option<PathBuf>>>,
     together: Together,
     guests: BTreeMap<PaneId, Guest>,
+    /// The other PC's panes as last heard, for the moment in which a broken line is called again.
+    their_cards: Vec<Card>,
     /// There is another PC that knows this one.
     paired: bool,
     /// What the other PC has seen of each pane it looks at: the round, the screen, and when.
@@ -235,6 +237,7 @@ impl App {
             folder_dialog: None,
             together,
             guests: BTreeMap::new(),
+            their_cards: Vec::new(),
             paired: false,
             seen: HashMap::new(),
             #[cfg(debug_assertions)]
@@ -911,6 +914,7 @@ impl App {
                 ui.add_space(4.0);
                 let palette = self.config.palette(None);
                 self.together.sign(ui, &palette, &mut self.config.talk);
+                self.together.restart(ui, &palette);
             });
         });
     }
@@ -1164,6 +1168,9 @@ impl App {
 
         // Theirs. What is no longer shown over there is gone here at once, its last picture too.
         let theirs = link.theirs();
+        if connected || !self.together.moment() {
+            self.their_cards.clone_from(&theirs);
+        }
         let palette = self.config.palette(None);
         for guest in self.guests.values_mut() {
             match theirs.iter().find(|c| c.id == guest.number) {
@@ -1204,11 +1211,11 @@ impl App {
         let link = self.together.link();
         ui.add_space(2.0);
         ui.label(RichText::new(other).strong().color(together::theirs(palette)));
-        if !matches!(link.state(), State::Connected { .. }) {
+        if !matches!(link.state(), State::Connected { .. }) && !self.together.moment() {
             ui.label(RichText::new(format!("Waiting for {other}")).size(12.0).color(dim));
             return;
         }
-        let cards = link.theirs();
+        let cards = self.their_cards.clone();
         if cards.is_empty() {
             ui.label(RichText::new(format!("{other} hasn't turned on showing terminals")).size(12.0).color(dim));
         }
@@ -1295,7 +1302,9 @@ impl App {
         }
         actions.extend(out.copy.map(Action::Copy));
         // Said over it, so that nobody takes an old picture for a live one.
-        let why = if !connected {
+        let why = if self.together.moment() {
+            None
+        } else if !connected {
             Some(format!("Waiting for {other}. This is how it was."))
         } else if !guest.here {
             Some(format!("{other} no longer shows this pane."))

@@ -22,6 +22,9 @@ const LINES: usize = 300;
 /// How long a second click on "Forget" counts.
 const SURE: Duration = Duration::from_secs(4);
 
+/// A broken line is only spoken of when it takes longer than this.
+const MOMENT: Duration = Duration::from_secs(8);
+
 pub struct Together {
     link: Link,
     window: bool,
@@ -72,11 +75,37 @@ impl Together {
         }
     }
 
+    /// The line has just broken and is being called again: mostly it is back before anyone needs to know.
+    pub fn moment(&self) -> bool {
+        self.link.broken().is_some_and(|since| since < MOMENT)
+    }
+
+    /// That a new version waits until nobody works here; laid out from the right. A line that stays, not a toast.
+    pub fn restart(&self, ui: &mut Ui, palette: &Palette) {
+        let Some(why) = self.restart_line() else { return };
+        if ui.button(RichText::new("Not now").size(13.0)).on_hover_text("Leave it for the next time Agent Deck is started").clicked() {
+            self.link.stop();
+        }
+        ui.add(egui::Label::new(RichText::new(&why).size(13.0).color(palette.ansi[11])).truncate()).on_hover_text(&why);
+    }
+
+    fn restart_line(&self) -> Option<String> {
+        #[cfg(debug_assertions)]
+        if std::env::var("AGENT_DECK_DEMO").is_ok_and(|d| d == "restart") {
+            return Some("Agent Deck has a new version. It starts again by itself as soon as nobody works here".into());
+        }
+        self.link.restart()
+    }
+
     /// The link's sign and the button of the conversation; laid out from the right.
     pub fn sign(&mut self, ui: &mut Ui, palette: &Palette, talk: &mut bool) {
         let dim = mix(palette.fg, palette.bg, 0.45);
         let (dot, color, text, tip) = match self.link.state() {
             State::Connected { name } => ("●", palette.ansi[10], called(&name), format!("Connected to {}", called(&name))),
+            State::Waiting { name } if self.moment() => {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                ("○", palette.ansi[11], "A moment…".into(), format!("The line to {} broke and is being called again", called(&name)))
+            }
             State::Waiting { name } => {
                 let name = called(&name);
                 ("○", palette.ansi[11], format!("Waiting for {name}"), format!("{name}'s Agent Deck isn't open, or their PC is off"))
@@ -126,14 +155,17 @@ impl Together {
         }
         let mut open = true;
         let screen = ctx.content_rect();
-        let above = pos2(screen.center().x, screen.min.y + 90.0);
-        egui::Window::new("The other PC").pivot(Align2::CENTER_TOP).default_pos(above).default_height(screen.height() - 160.0).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        // In a small window: less room above it, and never wider than the window.
+        let top = if screen.height() < 620.0 { 42.0 } else { 90.0 };
+        let above = pos2(screen.center().x, screen.min.y + top);
+        let wide = |most: f32| most.min(screen.width() - 44.0).max(200.0);
+        egui::Window::new("The other PC").pivot(Align2::CENTER_TOP).default_pos(above).default_height(screen.height() - top - 12.0).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let helper = self.link.helper();
             let state = self.link.state();
             let other = self.other();
             let both = helper.here && other.is_some();
             self.helping &= both;
-            ui.set_width(if self.helping { 600.0 } else { 430.0 });
+            ui.set_width(wide(if self.helping { 600.0 } else { 430.0 }));
             ui.spacing_mut().item_spacing.y = 8.0;
             if let (true, Some(other)) = (both, &other) {
                 ui.horizontal(|ui| {
@@ -142,8 +174,8 @@ impl Together {
                 });
                 ui.separator();
                 if self.helping {
-                    egui::ScrollArea::vertical().max_height(screen.height() - 240.0).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.set_width(585.0);
+                    egui::ScrollArea::vertical().max_height((screen.height() - top - 125.0).max(80.0)).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.set_width(wide(600.0) - 15.0);
                         for what in helping::page(ui, palette, other, &helper, &mut self.sure) {
                             self.help(what, ui.ctx());
                         }
@@ -279,7 +311,7 @@ impl Together {
     fn paired(&mut self, ui: &mut Ui, palette: &Palette, name: &str, here: bool) {
         ui.horizontal(|ui| {
             ui.colored_label(if here { palette.ansi[10] } else { palette.ansi[11] }, if here { "●" } else { "○" });
-            ui.label(RichText::new(if here { format!("Connected to {name}") } else { format!("Waiting for {name}") }).size(16.0).strong());
+            ui.label(RichText::new(if here { format!("Connected to {name}") } else if self.moment() { "A moment…".into() } else { format!("Waiting for {name}") }).size(16.0).strong());
         });
         if !here {
             ui.label(format!("It goes on by itself as soon as {name}'s Agent Deck is open."));
@@ -480,7 +512,7 @@ impl Demo {
             link.show_code();
         }
         let mut together = Together::new(link);
-        together.window = !matches!(what.as_str(), "talk" | "panes" | "private");
+        together.window = !matches!(what.as_str(), "talk" | "panes" | "private" | "restart");
         Some((Self { what, friend: Some(friend), entered: false, entered_page: false, shown: None, names: String::new(), started: Instant::now() }, together))
     }
 
