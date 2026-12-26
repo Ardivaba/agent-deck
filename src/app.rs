@@ -3,10 +3,10 @@
 use crate::control::{Call, INSTRUCTIONS, Reply, SESSION_REPORT, Server};
 use crate::fonts::Fonts;
 use crate::ghost::{Ghost, Stop, Target};
-use crate::link::{Card, State};
+use crate::link::{self, Card, State};
 use crate::layout::{Dir, Handle, Node, PRESETS, PaneId, Side, neighbor};
 use crate::resume::{self, Start};
-use crate::session::{Session, SessionEvent, Status};
+use crate::session::{self, Session, SessionEvent, Status};
 use crate::mirror::Seen;
 use crate::together::{self, Together, called};
 use crate::theme::{Config, Kind, PANE_COLORS, PaneSpec, Palette, Scheme, Workspace, hex, mix, parse_color};
@@ -60,6 +60,8 @@ struct Pane {
     session: Result<Session, String>,
     started: SystemTime,
     close_armed: Option<Instant>,
+    /// Its agent was started with leave to do anything without asking.
+    asks_nobody: bool,
 }
 
 impl Pane {
@@ -301,7 +303,8 @@ impl App {
         self.next_id = self.next_id.max(spec.id + 1);
         let started = SystemTime::now();
         let session = self.spawn(&spec, start, ctx);
-        self.panes.insert(spec.id, Pane { spec, session, started, close_armed: None });
+        let asks_nobody = session::asks_nobody(spec.kind, &self.config);
+        self.panes.insert(spec.id, Pane { spec, session, started, close_armed: None, asks_nobody });
     }
 
     /// Start a pane again where its agent left off.
@@ -500,6 +503,18 @@ impl App {
             ask.running = Some(rx);
             ask.answer = None;
         }
+    }
+
+    /// Jobs are the link's business: its own thread answers, in the name of the pane that asks.
+    fn job_tool(&self, call: Call) {
+        let refuse = match call.pane.and_then(|id| self.panes.get(&id)) {
+            None => "only an agent in a pane can do this",
+            Some(p) if p.asks_nobody && call.tool != "job_list" => {
+                "this pane's agent was started so that it never asks for permission. Jobs from another PC need one that asks"
+            }
+            Some(p) => return self.together.link().tool(&p.spec.name, &call.tool, call.args, call.reply),
+        };
+        let _ = call.reply.send(Err(refuse.into()));
     }
 
     fn resolve_pane(&self, value: &Value, caller: Option<PaneId>) -> Result<PaneId, String> {
@@ -1658,6 +1673,10 @@ impl eframe::App for App {
             }
         }
         while let Some(call) = self.server.as_ref().and_then(|s| s.calls.try_recv().ok()) {
+            if link::tools::NAMES.contains(&call.tool.as_str()) {
+                self.job_tool(call);
+                continue;
+            }
             let closing = (call.tool == "close_pane")
                 .then(|| self.resolve_pane(&call.args["pane"], call.pane).ok())
                 .flatten()

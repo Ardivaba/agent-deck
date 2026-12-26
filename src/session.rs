@@ -394,6 +394,18 @@ impl Drop for Session {
     }
 }
 
+/// An agent that asks nobody before it acts. Such a one must not be moved by words from another PC.
+pub fn asks_nobody(kind: Kind, config: &Config) -> bool {
+    let has = |command: &str, flags: &[&str]| flags.iter().any(|f| command.contains(f));
+    match kind {
+        Kind::Shell => false,
+        Kind::Claude => {
+            config.claude_skip_permissions || has(&config.claude_command, &["--dangerously-skip-permissions", "bypassPermissions"])
+        }
+        Kind::Codex => has(&config.codex_command, &["--yolo", "--dangerously-bypass-approvals-and-sandbox", "danger-full-access"]),
+    }
+}
+
 /// An agent's command line, with the flags that continue its conversation.
 fn agent_command(kind: Kind, config: &Config, start: &Start) -> String {
     let session = match start {
@@ -513,6 +525,9 @@ mod tests {
         assert_eq!(run(&config, Kind::Claude, Start::Session(id.into())), format!("{skip} --resume {id}"));
         config.claude_command = skip.into();
         assert_eq!(run(&config, Kind::Claude, Start::Fresh), skip);
+        config.claude_skip_permissions = false;
+        assert!(asks_nobody(Kind::Claude, &config) && !asks_nobody(Kind::Codex, &config) && !asks_nobody(Kind::Shell, &config));
+        assert!(!asks_nobody(Kind::Claude, &Config::default()));
     }
 
     #[test]
