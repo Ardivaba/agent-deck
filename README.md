@@ -98,6 +98,16 @@ the folder as `<name>.part` and rename it when it is complete. The fields are ch
 Limits: 64 MB a file, 256 MB and 200 files together, and only texts, pictures, films, patches and bundles: nothing
 that runs by itself.
 
+## Seeing each other's terminals
+
+When two Agent Decks are connected, the side panel has two parts: the other one's panes above, yours below.
+Click one of theirs to open it in a tile. It is live and view only: nothing you type or click goes there.
+
+Nothing of yours is shown until you tick "Show my terminals". Then the other one sees everything on them,
+passwords too, if one stands there. Right-click a pane and tick "Private" to leave it out: the other PC then
+doesn't even know there is one, and if somebody was looking, the picture ends at once. An eye on a pane says
+that somebody is looking at it. "Forget" switches showing off again.
+
 ## Settings
 
 `%APPDATA%\agent-deck\config.json` (`~/.config/agent-deck/config.json` elsewhere). Edit it while the app is

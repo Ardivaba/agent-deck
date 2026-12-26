@@ -54,6 +54,9 @@ fn run_window(dir: Option<PathBuf>) -> Result<(), String> {
             .with_icon(icon())
             .with_inner_size([1400.0, 860.0])
             .with_min_inner_size([480.0, 320.0]),
+        // Where the window stood is remembered beside the settings it was started with, so that a second one
+        // with settings of its own doesn't change the place of the first.
+        persistence_path: std::env::var_os("AGENT_DECK_CONFIG").map(|c| PathBuf::from(c).with_file_name("window.ron")),
         ..Default::default()
     };
     eframe::run_native("agent-deck", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, dir)?))))

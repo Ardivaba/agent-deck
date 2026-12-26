@@ -373,6 +373,8 @@ pub struct Demo {
     entered: bool,
     /// The round of the made-up screen that was sent last.
     shown: Option<u32>,
+    names: String,
+    started: Instant,
 }
 
 #[cfg(debug_assertions)]
@@ -417,8 +419,8 @@ impl Demo {
             link.show_code();
         }
         let mut together = Together::new(link);
-        together.window = !matches!(what.as_str(), "talk" | "panes");
-        Some((Self { what, friend: Some(friend), entered: false, shown: None }, together))
+        together.window = !matches!(what.as_str(), "talk" | "panes" | "private");
+        Some((Self { what, friend: Some(friend), entered: false, shown: None, names: String::new(), started: Instant::now() }, together))
     }
 
     pub fn step(&mut self, together: &mut Together) {
@@ -432,17 +434,31 @@ impl Demo {
             friend.enter_code(&code);
             self.entered = true;
         }
-        if self.what == "panes" && let Some(friend) = &self.friend {
+        if matches!(self.what.as_str(), "panes" | "private") && let Some(friend) = &self.friend {
             use crate::link::{Card, Screen};
             use crate::theme::Kind;
             let card = |id, kind, name: &str, color: &str, status: &str, title: &str| Card { id, kind, name: name.into(), color: Some(color.into()), status: status.into(), title: title.into() };
-            friend.set_panes(vec![
+            // ("private": after four seconds each side takes back what the other one is looking at)
+            let over = self.what == "private" && self.started.elapsed() > Duration::from_secs(5);
+            let mut cards = vec![
                 card(1, Kind::Claude, "Engine", "teal", "working", "Look into the crash on the RTX 4090"),
                 card(2, Kind::Codex, "Icons", "pink", "turn", "35 potions are painted"),
                 card(3, Kind::Shell, "Shell", "yellow", "idle", ""),
-            ]);
-            if let Some(id) = friend.theirs().first().map(|c| c.id) {
+            ];
+            if over {
+                cards.remove(0);
+            }
+            friend.set_panes(cards);
+            let names = friend.theirs().iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ");
+            if names != self.names {
+                eprintln!("the other one sees: [{names}]");
+                self.names = names;
+            }
+            if let Some(id) = friend.theirs().first().map(|c| c.id).filter(|_| !over) {
                 friend.watch(vec![id]);
+            }
+            while let Some(s) = friend.next_screen() {
+                eprintln!("and gets of pane {}: {} letters", s.pane, s.text.len());
             }
             for (pane, round) in friend.watched() {
                 if self.shown != Some(round) {

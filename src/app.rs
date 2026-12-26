@@ -891,7 +891,10 @@ impl App {
     fn picture(&mut self, ctx: &egui::Context) {
         let Some(demo) = &mut self.demo else { return };
         demo.demo.step(&mut self.together);
-        if demo.demo.what == "panes" {
+        if demo.demo.what == "private" && demo.started.elapsed() > Duration::from_secs(5) && let Some(pane) = self.panes.values_mut().next() {
+            pane.spec.private = true;
+        }
+        if matches!(demo.demo.what.as_str(), "panes" | "private") {
             if self.panes.is_empty() {
                 for (name, color) in [("ui", "orange"), ("levels", "blue"), ("bank", "green")] {
                     let id = self.open(Kind::Shell, self.directory(), None, ctx);
@@ -901,7 +904,7 @@ impl App {
                 }
                 self.config.show_terminals = true;
             }
-            if self.guests.is_empty() && self.together.link().theirs().len() == 3 {
+            if self.guests.is_empty() && self.together.link().theirs().len() == 3 && self.panes.values().next().is_some_and(|p| !p.spec.private) {
                 self.open_guest(1, ctx);
             }
         }
