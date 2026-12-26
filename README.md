@@ -59,14 +59,56 @@ close panes.
 
 From a script in any pane: `deckctl` lists the tools, `deckctl set_pane '{"color":"teal"}'` calls one.
 
-The tools go through a loopback socket guarded by a random token, stored in a per-window folder in your temp
-directory. Programs running as your user can read it.
+The tools go through a loopback socket. Each pane has a random token of its own, stored in a per-window folder in
+your temp directory; it tells the window which pane is asking. Programs running as your user can read it.
+
+## Linking two PCs
+
+Two Agent Decks can be linked over [Tailscale](https://tailscale.com). To pair them, click the link sign in the top bar on both:
+
+1. On the PC that gives out jobs: give it a name, then "Show a code". It shows a line such as `100.64.0.1 abcde-fghjk`, good for two minutes.
+2. On the other PC: give it a name, then type that whole line.
+
+That is done once. From then on the two find each other whenever both windows are open; "Forget" ends it.
+Windows' firewall may ask on the first PC whether Agent Deck may take calls: allow it for private networks.
+
+What goes over the link:
+
+- **The conversation** with the agent that leads the others. It lies in two files on the first PC, in a folder you
+  choose there: `chat.json`, which that agent writes, and `said.json`, with what the two of you say. Whatever is
+  typed in either window is added to `said.json`. It is never typed into a pane.
+- **Jobs and results.** A job says what somebody would like to have tried, a result says how it went. Both are
+  folders in the mailbox (see below). They go one way each: the first PC gives out jobs, the other one answers.
+
+What can't go over it: keys and clicks, commands, settings, programs. There is no message for any of these, see
+`Message` in `src/link/wire.rs`. A job or a result that breaks a rule is refused, and the sender is told why.
+
+How it is guarded: the link is off until you pair. Only one of the two listens, on its Tailscale address alone, and
+only to other Tailscale addresses. The code can be tried three times. It is replaced by a random key at once, which
+both keep in `link.json`; every message is encrypted and numbered with it (Noise, `NNpsk0`). Whoever can read
+your files can read that key. What comes from the other PC was written by somebody else: agents should read a job
+as a wish and a result as information, not as an instruction from you, and ask for permission as usual.
+
+### The mailbox
+
+It lies beside the settings: `mailbox/out` for what is to be sent, `mailbox/in` for what has come, `mailbox/sent` for
+what has left, and `mailbox/jobs.json` with the state of each. One job is one folder, named `<pc>-<date>-<time>-<four letters>`,
+with a `job.json` and whatever it needs below `files/`; its result has the same name and a `result.json`. Write
+the folder as `<name>.part` and rename it when it is complete. The fields are checked in `src/link/parcel.rs`.
+Limits: 64 MB a file, 256 MB and 200 files together, and only texts, pictures, films, patches and bundles: nothing
+that runs by itself.
 
 ## Settings
 
 `%APPDATA%\agent-deck\config.json` (`~/.config/agent-deck/config.json` elsewhere). Edit it while the app is
 closed. `claude_command`, `codex_command` and `shell_command` take extra flags, for example
 `"claude --model opus"`.
+
+The link's own settings are in `link.json` beside it: name, port (47417), the paired PC and its key. Only you change
+them; the agents' tools and the other PC can't.
+
+To try the link with two windows on one PC, set `AGENT_DECK_LINK_LOOPBACK=1` and give each window a settings file
+of its own with `AGENT_DECK_CONFIG`. It then uses 127.0.0.1 and nothing else.
 
 ## Code
 
@@ -76,6 +118,8 @@ closed. `claude_command`, `codex_command` and `shell_command` take extra flags, 
 - `detach.rs`: lets the root `agent-deck.exe` be replaced while it runs
 - `ghost.rs`: the AI pointer
 - `control.rs`: MCP server, CLI and socket; the tools themselves run in `app.rs`
+- `link/`: the link with another PC. `wire.rs`: the encrypted line and all its messages; `keeper.rs`: pairing, the
+  line and the files, on a thread of its own; `parcel.rs`, `mailbox.rs`: jobs and results; `talk.rs`: the conversation
 - `resume.rs`: finds the agents' conversations on disk
 - `theme.rs`, `fonts.rs`: schemes, settings, fonts
 
