@@ -15,13 +15,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CODE_LIVES: Duration = Duration::from_secs(120);
+const CODE_LIVES: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 120 });
 const TRIES: u8 = 3;
 /// Letters that can't be taken for one another.
 const LETTERS: &[u8; 23] = b"abcdefghjkmnpqrstuvwxyz";
 /// A sign of life goes out this often, and a line without any for so long is dead.
 const SIGN: Duration = Duration::from_secs(5);
 const SILENT: Duration = Duration::from_secs(20);
+/// How often files and settings are looked at. Tests don't want to wait.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 1000 });
 const PATIENCE: Duration = Duration::from_secs(120);
 const SCREENS: usize = 8 << 20;
 const OTHER_WINDOW: &str = "Another window of Agent Deck on this PC has the link";
@@ -57,10 +59,6 @@ pub struct Place {
 }
 
 impl Place {
-    pub fn from_env() -> Self {
-        Self { loopback: std::env::var_os("AGENT_DECK_LINK_LOOPBACK").is_some() }
-    }
-
     fn allows(self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(ip) if self.loopback => ip.is_loopback(),
@@ -236,7 +234,7 @@ fn give_key(gate: &SharedGate, mut wire: Wire, mut reader: Reader) -> io::Result
     let key = hex(&random::<32>());
     wire.send(&Message::Key { key: key.clone(), name: name.clone() })?;
     reader.limit(Some(Duration::from_secs(10)))?;
-    match reader.next()? {
+    match reader.hear()? {
         Frame::Message(Message::Kept { name: theirs }) if is_name(&theirs) && theirs != name => {
             Ok(Paired { name: theirs, key, address: None })
         }
@@ -267,7 +265,7 @@ fn pair(line: &str, port: u16, place: Place, name: &str, events: &Sender<Event>)
     let words = |e: io::Error| format!("Pairing didn't work: {e}");
     let (mut wire, mut reader) = wire::call(stream, Purpose::Pair, |salt| wire::stretch(&code, salt)).map_err(words)?;
     reader.limit(Some(Duration::from_secs(10))).map_err(words)?;
-    match reader.next().map_err(words)? {
+    match reader.hear().map_err(words)? {
         Frame::Message(Message::Key { name: theirs, .. }) if theirs == name => {
             Err(format!("Both PCs are called {name}. Give one of them another name first"))
         }
@@ -275,7 +273,7 @@ fn pair(line: &str, port: u16, place: Place, name: &str, events: &Sender<Event>)
             wire.send(&Message::Kept { name: name.into() }).map_err(words)?;
             let _ = events.send(Event::Paired(Paired { name: theirs, key, address: Some(address.to_string()) }));
             // Until the other side has read it and hangs up.
-            let _ = reader.next();
+            let _ = reader.hear();
             Ok(())
         }
         _ => Err("Pairing didn't work: the other side didn't answer as expected".into()),
@@ -437,7 +435,7 @@ impl Keeper {
 
     fn take_lock(&mut self) {
         let root = self.home.join("mailbox");
-        let file = std::fs::create_dir_all(&root).and_then(|()| File::options().create(true).append(true).open(root.join("lock")));
+        let file = std::fs::create_dir_all(&root).and_then(|()| File::options().read(true).write(true).create(true).truncate(false).open(root.join("lock")));
         match file {
             Ok(file) if file.try_lock().is_ok() => {
                 self.lock = Some(file);
@@ -488,7 +486,7 @@ impl Keeper {
         if now < self.next_look {
             return;
         }
-        self.next_look = now + Duration::from_secs(1);
+        self.next_look = now + LOOK;
         if self.lock.is_none() {
             self.take_lock();
             if self.lock.is_none() {
@@ -684,7 +682,7 @@ impl Keeper {
             Event::Missed(why) => {
                 self.calling = false;
                 self.misses = (self.misses + 1).min(4);
-                self.next_call = Instant::now() + Duration::from_secs(1 << self.misses);
+                self.next_call = Instant::now() + LOOK * (1 << self.misses);
                 if self.settings.on && self.settings.other.is_some() {
                     self.say_trouble(why);
                 }
@@ -804,7 +802,7 @@ impl Keeper {
                 return;
             }
             loop {
-                let frame = reader.next().map_err(|e| match e.kind() {
+                let frame = reader.hear().map_err(|e| match e.kind() {
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "nothing was heard for a while".into(),
                     io::ErrorKind::UnexpectedEof => "the other side hung up".into(),
                     _ => e.to_string(),
@@ -855,7 +853,7 @@ impl Keeper {
 
     fn lost(&mut self, why: &str) {
         self.hang_up();
-        self.next_call = Instant::now() + Duration::from_secs(1);
+        self.next_call = Instant::now() + LOOK;
         self.say_trouble(format!("The line was cut: {why}"));
     }
 

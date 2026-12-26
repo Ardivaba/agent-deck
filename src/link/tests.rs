@@ -1,0 +1,550 @@
+//! Two whole links in one process, on 127.0.0.1, and callers that don't play by the rules.
+
+use super::parcel::hex;
+use super::settings::{Paired, Settings};
+use super::wire::{self, Frame, Message, Purpose, Reader, What, Wire};
+use super::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
+use std::time::Duration;
+
+static PORT: AtomicU16 = AtomicU16::new(0);
+const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+/// A folder for one test, gone at its end, and a port nobody else uses.
+struct Room {
+    dir: PathBuf,
+    port: u16,
+}
+
+impl Room {
+    fn new(name: &str) -> Self {
+        let base = 20_000 + (std::process::id() % 20_000) as u16;
+        let port = base + PORT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("agent-deck-link-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for pc in ["one", "two", "talk"] {
+            std::fs::create_dir_all(dir.join(pc)).unwrap();
+        }
+        Self { dir, port }
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.dir.join(path)
+    }
+
+    fn start(&self, pc: &str) -> Link {
+        Link::start_at(egui::Context::default(), self.at(pc), true)
+    }
+
+    /// `one` listens and gives out jobs, `two` calls it at `port` and takes them.
+    fn paired(&self, port: u16) {
+        for (me, other, address) in [("one", "two", None), ("two", "one", Some(format!("127.0.0.1:{port}")))] {
+            let other = Paired { name: other.into(), key: KEY.into(), address };
+            let settings = Settings { on: true, name: me.into(), port: self.port, other: Some(other), ..Default::default() };
+            settings.save(&self.at(me)).unwrap();
+        }
+    }
+
+    fn unpaired(&self) {
+        for me in ["one", "two"] {
+            Settings { port: self.port, ..Default::default() }.save(&self.at(me)).unwrap();
+        }
+    }
+
+    fn settings(&self, pc: &str) -> Settings {
+        Settings::load(&self.at(pc)).0
+    }
+
+    fn json(&self, path: &str) -> Value {
+        std::fs::read_to_string(self.at(path)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Call `one` as `two` would, with the right key.
+    fn liar(&self) -> (Wire, Reader) {
+        let mut key = [0; 32];
+        (0..32).for_each(|i| key[i] = u8::from_str_radix(&KEY[2 * i..2 * i + 2], 16).unwrap());
+        let stream = until("the door", || TcpStream::connect(("127.0.0.1", self.port)).ok());
+        let (wire, reader) = wire::call(stream, Purpose::Line, |_| key).unwrap();
+        reader.limit(Some(Duration::from_secs(5))).unwrap();
+        (wire, reader)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        // The keepers let go of their files a moment after the links are dropped.
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(&self.dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[track_caller]
+fn until<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(t) = done() {
+            return t;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "waited in vain for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[track_caller]
+fn wait(what: &str, mut done: impl FnMut() -> bool) {
+    until(what, || done().then_some(()));
+}
+
+fn connected(link: &Link) -> bool {
+    matches!(link.state(), State::Connected { .. })
+}
+
+fn code(link: &Link) -> String {
+    link.show_code();
+    until("a code", || match link.state() {
+        State::Showing { code, .. } => Some(code),
+        _ => None,
+    })
+}
+
+fn sum(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn job(id: &str, files: &[(&str, &[u8])]) -> Value {
+    let list: Vec<Value> = files.iter().map(|(p, b)| json!({"path": p, "size": b.len(), "sha256": sum(b)})).collect();
+    json!({
+        "format": "job/1", "id": id, "from": "one", "to": "two", "by": "tester",
+        "made": "2026-12-26T20:15:00+02:00", "title": "Does it hold?", "project": "a-game",
+        "base": {"game": "0".repeat(40), "engine": "0".repeat(40)}, "change": {"kind": "none"},
+        "try": "Try it.", "right_if": ["It holds", "Nothing breaks"], "wants": ["log"], "urgent": "today",
+        "needs": {"minutes": 5, "games": 1, "card": "any", "alone": false}, "files": list,
+    })
+}
+
+fn result(id: &str, state: &str, files: &[(&str, &[u8])]) -> Value {
+    let list: Vec<Value> = files.iter().map(|(p, b)| json!({"path": p, "size": b.len(), "sha256": sum(b)})).collect();
+    json!({
+        "format": "result/1", "id": id, "from": "two", "to": "one", "by": "tester 2", "made": "2026-12-26T20:24:10+02:00",
+        "state": state, "answers": [{"ok": true, "said": "yes"}, {"ok": state == "passed", "said": "so"}],
+        "tried": "All of it", "not_tried": "nothing", "files": list,
+    })
+}
+
+/// Put a parcel into a mailbox the way everybody should: whole, by a rename.
+fn put(room: &Room, pc: &str, value: &Value, files: &[(&str, &[u8])]) {
+    let id = value["id"].as_str().unwrap();
+    let out = room.at(pc).join("mailbox/out");
+    let part = out.join(format!("{id}.part"));
+    std::fs::create_dir_all(part.join("files")).unwrap();
+    let name = if value["format"] == "job/1" { "job.json" } else { "result.json" };
+    std::fs::write(part.join(name), value.to_string()).unwrap();
+    for (path, bytes) in files {
+        std::fs::create_dir_all(part.join(path).parent().unwrap()).unwrap();
+        std::fs::write(part.join(path), bytes).unwrap();
+    }
+    std::fs::rename(part, out.join(id)).unwrap();
+}
+
+fn state_of(link: &Link, id: &str) -> String {
+    link.jobs().into_iter().find(|j| j.id == id).map(|j| j.state).unwrap_or_default()
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut all: Vec<String> =
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn pairs_talks_and_carries_a_job_there_and_back() {
+    let room = Room::new("whole");
+    room.unpaired();
+    std::fs::write(room.at("talk/chat.json"), json!({"messages": [
+        {"id": "m1", "from": "lead", "text": "Hello", "time": "2026-12-26 10:00:00"}]}).to_string()).unwrap();
+    let (one, two) = (room.start("one"), room.start("two"));
+    one.show_code();
+    wait("the hint about the name", || one.trouble().is_some_and(|t| t.contains("name")));
+    assert!(one.set_name("A b").is_err());
+    one.set_name("one").unwrap();
+    two.set_name("two").unwrap();
+    one.set_talk_folder(Some(room.at("talk")));
+
+    let line = code(&one);
+    two.enter_code(&line);
+    wait("both to be connected", || connected(&one) && connected(&two));
+    assert_eq!(one.state(), State::Connected { name: "two".into() });
+    let (a, b) = (room.settings("one").other.unwrap(), room.settings("two").other.unwrap());
+    assert_eq!(a.key, b.key);
+    assert_eq!((a.key.len(), a.address), (64, None));
+    assert!(one.set_name("other").is_err(), "the name is known over there");
+
+    // The conversation: what was there, what is said here and there, and what comes from the agent.
+    wait("the first line over there", || two.talk().iter().any(|l| l.text == "Hello" && !l.person && l.from == "lead"));
+    two.say("Greetings from two, õäöü");
+    wait("what two said", || one.talk().iter().any(|l| l.text == "Greetings from two, õäöü" && l.from == "two" && l.person));
+    wait("nothing unsent", || two.unsent().is_empty() && two.talk().len() == 2);
+    one.say("And from one");
+    wait("what one said", || two.talk().iter().any(|l| l.text == "And from one" && l.from == "one"));
+    std::fs::write(room.at("talk/chat.json"), json!({"messages": [
+        {"id": "m1", "from": "lead", "text": "Hello", "time": "2026-12-26 10:00:00"},
+        {"id": "m2", "from": "lead", "text": "News", "time": "2099-12-26 10:00:00"}]}).to_string()).unwrap();
+    wait("the agent's news", || two.talk().last().is_some_and(|l| l.text == "News"));
+    wait("the number at the sign", || one.unseen() == 1 && two.unseen() == 1);
+    two.seen();
+    wait("seen", || two.unseen() == 0);
+    let said = room.json("talk/said.json");
+    assert_eq!(said["said"].as_array().unwrap().len(), 2);
+    assert_eq!(said["said"][0]["player"], "two");
+
+    // A job with files, and its answer.
+    let id = "one-20261226-201500-kwtz";
+    let big: Vec<u8> = (0..200_000u32).flat_map(|i| i.to_le_bytes()).collect();
+    let files: [(&str, &[u8]); 3] = [("files/a/big.log", &big), ("files/empty.txt", b""), ("files/x.patch", b"diff")];
+    put(&room, "one", &job(id, &files), &files);
+    wait("the job to arrive", || room.at("two/mailbox/in").join(id).is_dir());
+    assert_eq!(std::fs::read(room.at("two/mailbox/in").join(id).join("files/a/big.log")).unwrap(), big);
+    assert_eq!(room.json(&format!("two/mailbox/in/{id}/job.json")), job(id, &files));
+    wait("delivered", || state_of(&one, id) == "delivered" && names(&room.at("one/mailbox/out")).is_empty());
+    assert!(two.jobs()[0].theirs && !one.jobs()[0].theirs);
+
+    put(&room, "two", &json!({"format": "result/1", "id": id, "from": "two", "to": "one", "by": "tester 2",
+        "made": "2026-12-26T20:20:00+02:00", "state": "taken", "files": []}), &[]);
+    wait("taken", || state_of(&one, id) == "taken");
+    let shot: [(&str, &[u8]); 1] = [("files/shot.png", b"not really a picture")];
+    wait("room for the answer", || names(&room.at("two/mailbox/out")).is_empty());
+    put(&room, "two", &result(id, "passed", &shot), &shot);
+    wait("passed", || state_of(&one, id) == "passed" && state_of(&two, id) == "passed");
+    assert_eq!(names(&room.at("one/mailbox/in").join(id)), ["files", "result.json"]);
+
+    // The same job twice comes to nothing.
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::remove_dir_all(room.at("two/mailbox/in").join(id)).unwrap();
+    put(&room, "one", &job(id, &files), &files);
+    wait("the second one to be put away", || names(&room.at("one/mailbox/out")).is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(names(&room.at("two/mailbox/in")).is_empty());
+    assert_eq!(state_of(&one, id), "passed");
+
+    // One forgets the other: the line ends, and the key doesn't open the door any more.
+    one.forget();
+    wait("the end", || one.state() == State::Off && matches!(two.state(), State::Waiting { .. }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!connected(&two));
+}
+
+#[test]
+fn a_code_has_three_tries_and_a_short_life() {
+    let room = Room::new("tries");
+    room.unpaired();
+    let (one, two) = (room.start("one"), room.start("two"));
+    one.set_name("one").unwrap();
+    two.set_name("two").unwrap();
+    let line = code(&one);
+    let wrong = format!("127.0.0.1:{} aaaaa-aaaaa", room.port);
+    for left in [2, 1, 0] {
+        two.enter_code(&wrong);
+        wait("a word about the wrong code", || two.trouble().is_some_and(|t| t.contains("code isn't right")));
+        wait("one try less", || match one.state() {
+            State::Showing { tries, .. } => tries == left,
+            _ => left == 0,
+        });
+        two.cancel();
+        wait("the word to go", || two.trouble().is_none());
+    }
+    wait("a word on this side", || one.trouble().is_some_and(|t| t.contains("Three wrong")));
+    two.enter_code(&line);
+    wait("the right code not to help", || two.trouble().is_some());
+    assert_eq!((one.state(), two.state()), (State::Off, State::Off));
+
+    let line = code(&one);
+    wait("the code to run out", || one.state() == State::Off && one.trouble().is_some_and(|t| t.contains("run out")));
+    two.enter_code(&line);
+    wait("a word", || two.trouble().is_some());
+    assert!(room.settings("one").other.is_none() && room.settings("two").other.is_none());
+
+    for nonsense in ["", "abc", "abcde-fghjk", "8.8.8.8 abcde-fghjk", "127.0.0.1 abc"] {
+        two.cancel();
+        wait("the word to go", || two.trouble().is_none());
+        two.enter_code(nonsense);
+        wait("a word about nonsense", || two.trouble().is_some());
+    }
+    // Two PCs with the same name can't be paired: the name says whose a job is.
+    two.set_name("one").unwrap();
+    let line = code(&one);
+    two.enter_code(&line);
+    wait("a word about the names", || two.trouble().is_some_and(|t| t.contains("Both PCs")));
+    wait("the other side to end, too", || one.state() == State::Off);
+    assert!(room.settings("one").other.is_none());
+}
+
+/// Passes everything on, and hangs up after a number of bytes from the caller or to it.
+fn cutter(port: u16, to: u16, limits: Vec<u64>) -> Arc<AtomicBool> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let whole = Arc::new(AtomicBool::new(false));
+    let done = whole.clone();
+    std::thread::spawn(move || {
+        let mut limits = limits.into_iter();
+        for caller in listener.incoming().flatten() {
+            let limit = limits.next();
+            done.store(limit.is_none(), Ordering::Relaxed);
+            let Ok(other) = TcpStream::connect(("127.0.0.1", to)) else { continue };
+            let left = Arc::new(AtomicU64::new(limit.unwrap_or(u64::MAX)));
+            for (mut from, mut to) in [(caller.try_clone().unwrap(), other.try_clone().unwrap()), (other, caller)] {
+                let left = left.clone();
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        let room = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| Some(l.saturating_sub(n as u64))).unwrap();
+                        let n = n.min(usize::try_from(room).unwrap_or(n));
+                        if to.write_all(&buffer[..n]).is_err() || n < 4096 && room <= n as u64 {
+                            break;
+                        }
+                    }
+                    let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                });
+            }
+        }
+    });
+    whole
+}
+
+#[test]
+fn a_line_that_is_cut_anywhere_loses_and_doubles_nothing() {
+    let room = Room::new("cut");
+    let middle = room.port + 5000;
+    room.paired(middle);
+    let mut settings = room.settings("one");
+    settings.talk_folder = Some(room.at("talk"));
+    settings.save(&room.at("one")).unwrap();
+    // The greeting, the handshake, the first messages, the offer, and the files.
+    let limits: Vec<u64> = (0..60).map(|i| if i < 40 { i * 45 } else { 1800 + (i - 40) * 5800 }).collect();
+    let whole = cutter(middle, room.port, limits);
+    let (one, two) = (room.start("one"), room.start("two"));
+    let id = "one-20261226-201500-cuts";
+    let big: Vec<u8> = (0..30_000u32).flat_map(|i| (i * 7).to_le_bytes()).collect();
+    let files: [(&str, &[u8]); 2] = [("files/big.log", &big), ("files/small.txt", b"small")];
+    wait("the mailbox", || room.at("one/mailbox/out").is_dir());
+    put(&room, "one", &job(id, &files), &files);
+    two.say("said through a bad line");
+    wait("the line to hold", || whole.load(Ordering::Relaxed));
+    wait("the job", || state_of(&one, id) == "delivered");
+    assert_eq!(std::fs::read(room.at("two/mailbox/in").join(id).join("files/big.log")).unwrap(), big);
+    assert_eq!(names(&room.at("two/mailbox/in")), [id], "no half ones are left");
+    wait("the word", || two.unsent().is_empty());
+    let said = room.json("talk/said.json");
+    assert_eq!(said["said"].as_array().unwrap().len(), 1, "said once");
+}
+
+fn next_answer(reader: &mut Reader) -> Message {
+    loop {
+        if let Frame::Message(m) = reader.hear().expect("an answer")
+            && matches!(m, Message::Refused { .. } | Message::Want { .. } | Message::Have { .. } | Message::Got { .. } | Message::Said { .. })
+        {
+            return m;
+        }
+    }
+}
+
+#[test]
+fn who_has_the_key_can_still_not_do_more_than_the_rules_allow() {
+    let room = Room::new("liar");
+    room.paired(room.port);
+    let mut settings = room.settings("one");
+    settings.talk_folder = Some(room.at("talk"));
+    settings.save(&room.at("one")).unwrap();
+    let one = room.start("one");
+    let (mut wire, mut reader) = room.liar();
+    let refused = |wire: &mut Wire, reader: &mut Reader, what: What, value: Value| {
+        let id = value["id"].as_str().unwrap_or("").to_owned();
+        wire.send(&Message::Offer { what, id, json: value.to_string() }).unwrap();
+        match next_answer(reader) {
+            Message::Refused { why, .. } => why,
+            other => panic!("not refused: {other:?} for {value}"),
+        }
+    };
+    // Jobs go one way only.
+    let mut theirs = job("two-20261226-201500-evil", &[]);
+    (theirs["from"], theirs["to"]) = (json!("two"), json!("one"));
+    assert!(refused(&mut wire, &mut reader, What::Job, theirs).contains("takes no jobs"));
+    // An answer to something nobody asked.
+    let unknown = result("one-20261226-201500-nope", "passed", &[]);
+    assert!(refused(&mut wire, &mut reader, What::Result, unknown).contains("no such job"));
+
+    let id = "one-20261226-201500-okay";
+    put(&room, "one", &job(id, &[]), &[]);
+    loop {
+        if let Frame::Message(Message::Offer { what, id, .. }) = reader.hear().unwrap() {
+            wire.send(&Message::Got { what, id }).unwrap();
+            break;
+        }
+    }
+    wait("delivered", || state_of(&one, id) == "delivered");
+    let evil = [
+        ("../../evil.txt", "below files/"), ("files/../../evil.txt", "dot"), ("files/a:b.txt", "letters"), ("files/a.exe", "kind"),
+        ("files/a.exe.", "dot"), ("files/nul.txt", "Windows"), ("files/com1.log", "Windows"), ("files\\a.txt", "below files/"),
+        ("files/a\\..\\b.txt", "letters"), ("files//a.txt", "letters"), ("C:/a.txt", "below files/"), ("files/.txt", "dot"),
+        ("files/run.bat", "kind"), ("files/x.ps1", "kind"), ("files/x", "kind"),
+    ];
+    for (path, why) in evil {
+        let said = refused(&mut wire, &mut reader, What::Result, result(id, "passed", &[(path, b"x")]));
+        assert!(said.contains(why), "{path}: {said}");
+    }
+    let twice = result(id, "passed", &[("files/a.txt", b"x"), ("files/A.TXT", b"y")]);
+    assert!(refused(&mut wire, &mut reader, What::Result, twice).contains("twice"));
+    let both = result(id, "passed", &[("files/a.txt", b"x"), ("files/a.txt/b.txt", b"y")]);
+    assert!(refused(&mut wire, &mut reader, What::Result, both).contains("at once"));
+    let mut large = result(id, "passed", &[("files/a.txt", b"x")]);
+    large["files"][0]["size"] = json!(65u64 << 20);
+    assert!(refused(&mut wire, &mut reader, What::Result, large).contains("larger"));
+    let mut huge = result(id, "passed", &[]);
+    huge["extra"] = json!("x".repeat(70_000));
+    assert!(refused(&mut wire, &mut reader, What::Result, huge).contains("64 KB"));
+    let mut other = result(id, "passed", &[]);
+    other["from"] = json!("three");
+    assert!(refused(&mut wire, &mut reader, What::Result, other).contains("from and to"));
+    let mut one_answer = result(id, "passed", &[]);
+    one_answer["answers"] = json!([{"ok": true, "said": "x"}]);
+    assert!(refused(&mut wire, &mut reader, What::Result, one_answer).contains("1 answers to 2"));
+    let mut version = result(id, "passed", &[]);
+    version["format"] = json!("result/2");
+    assert!(refused(&mut wire, &mut reader, What::Result, version).contains("only result/1"));
+    let mut lie = result(id, "passed", &[]);
+    lie["answers"][1]["ok"] = json!(false);
+    assert!(refused(&mut wire, &mut reader, What::Result, lie).contains("not every answer"));
+
+    // Listed as one thing and sent as another; more than was listed; pieces of nothing.
+    for sent in [&b"other"[..], b"far too much"] {
+        let file = result(id, "passed", &[("files/a.txt", b"right")]);
+        wire.send(&Message::Offer { what: What::Result, id: id.into(), json: file.to_string() }).unwrap();
+        assert!(matches!(next_answer(&mut reader), Message::Want { .. }));
+        wire.data(sent).unwrap();
+        assert!(matches!(next_answer(&mut reader), Message::Refused { .. }));
+        wire.data(b"a piece of nothing").unwrap();
+    }
+    assert_eq!(names(&room.at("one/mailbox/in")), [""; 0]);
+    assert_eq!(state_of(&one, id), "delivered");
+
+    // Words: who said it is what the key says, not a message; ids and lengths are checked.
+    for (say, good) in [("said-0011", true), ("m17", false), ("said-<b>", false), ("said-0011", true)] {
+        wire.send(&Message::Say { id: say.into(), text: "hello".into() }).unwrap();
+        assert!(matches!(next_answer(&mut reader), Message::Said { why, .. } if why.is_none() == good), "{say}");
+    }
+    wire.send(&Message::Say { id: "said-0012".into(), text: "x".repeat(5000) }).unwrap();
+    assert!(matches!(next_answer(&mut reader), Message::Said { why: Some(_), .. }));
+    wire.send(&Message::Talk { whole: true, lines: Vec::new() }).unwrap();
+    wire.send(&Message::Unknown).unwrap();
+    let said = room.json("talk/said.json");
+    assert_eq!(said["said"].as_array().unwrap().len(), 1);
+    assert_eq!(said["said"][0]["player"], "two");
+
+    // Screens nobody asked for, and looks at panes nobody shows.
+    let screen = |pane| Message::Screen(Screen { pane, cols: 80, rows: 24, text: "x".into() });
+    let card = |id: u64| Card { id, kind: crate::theme::Kind::Shell, name: "p".into(), color: None, status: "idle".into(), title: String::new() };
+    one.set_panes(vec![card(1), card(2)]);
+    one.watch(vec![7]);
+    wire.send(&Message::Watch { panes: vec![2, 3] }).unwrap();
+    wire.send(&screen(8)).unwrap();
+    wire.send(&screen(7)).unwrap();
+    assert_eq!(until("the screen that was asked for", || one.next_screen()).pane, 7);
+    assert!(one.next_screen().is_none());
+    wait("only the shown one to be watched", || one.watched().iter().map(|w| w.0).eq([2]));
+    for pane in [1, 3, 2] {
+        one.send_screen(Screen { pane, cols: 80, rows: 24, text: format!("screen {pane}") });
+    }
+    loop {
+        if let Frame::Message(Message::Screen(s)) = reader.hear().unwrap() {
+            assert_eq!(s.pane, 2, "neither unwatched nor unshown ones");
+            break;
+        }
+    }
+    // Hidden again: nobody hears of it any more.
+    let round = one.watched()[0].1;
+    one.set_panes(vec![card(1)]);
+    assert!(one.watched().is_empty());
+    one.send_screen(Screen { pane: 2, cols: 80, rows: 24, text: "secret".into() });
+    one.set_panes(vec![card(1), card(2)]);
+    wire.send(&Message::Watch { panes: vec![2] }).unwrap();
+    wait("a new round", || one.watched().first().is_some_and(|w| w.0 == 2 && w.1 > round));
+    assert!(one.room());
+
+    // A broken frame ends the line, and a new one can be had.
+    drop(wire);
+    wait("the line to end", || !connected(&one));
+    let (_wire, _reader) = room.liar();
+    wait("a new line", || connected(&one));
+}
+
+#[test]
+fn strangers_are_turned_away() {
+    let room = Room::new("strangers");
+    room.paired(room.port);
+    let one = room.start("one");
+    let connect = || until("the door", || TcpStream::connect(("127.0.0.1", room.port)).ok());
+    assert!(wire::call(connect(), Purpose::Line, |_| [1; 32]).is_err());
+    wait("a word about the key", || one.trouble().is_some_and(|t| t.contains("key isn't known")));
+    assert!(wire::call(connect(), Purpose::Pair, |_| [1; 32]).is_err(), "no code is shown");
+    // Another version is named, on both sides.
+    let mut stream = connect();
+    let mut greeting = *b"ADLINK\x09L................";
+    stream.write_all(&greeting).unwrap();
+    stream.read_exact(&mut greeting).unwrap();
+    assert_eq!(&greeting[..8], b"ADLINK\x01L");
+    wait("a word about the version", || one.trouble().is_some_and(|t| t.contains("version 9")));
+    connect().write_all(b"GET / HTTP/1.1\r\nHost: somebody\r\n\r\n").unwrap();
+    wait("a word about a stranger", || one.trouble().is_some_and(|t| t.contains("not an Agent Deck")));
+    // Many who say nothing don't keep the right one out for longer than their time.
+    let _silent: Vec<TcpStream> = (0..3).map(|_| connect()).collect();
+    let (_wire, _reader) = room.liar();
+    wait("the right one", || connected(&one));
+    // The port is this window's alone.
+    assert!(TcpListener::bind(("127.0.0.1", room.port)).is_err());
+    // A second window on the same PC keeps its hands off.
+    let second = room.start("one");
+    wait("a word in the second window", || second.trouble().is_some_and(|t| t.contains("Another window")));
+    second.forget();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(connected(&one) && room.settings("one").other.is_some());
+}
+
+#[test]
+fn what_is_wrong_in_the_outbox_is_said_and_put_aside() {
+    let room = Room::new("outbox");
+    room.paired(room.port);
+    let one = room.start("one");
+    wait("the mailbox", || room.at("one/mailbox/out").is_dir());
+    let why = |id: &str| one.jobs().into_iter().find(|j| j.id == id && j.state == "refused").map(|j| j.why);
+    let mut no_title = job("one-20261226-201500-aaaa", &[]);
+    no_title.as_object_mut().unwrap().remove("title");
+    put(&room, "one", &no_title, &[]);
+    assert!(until("the first", || why("one-20261226-201500-aaaa")).contains("title"));
+    let mut late = job("one-20261226-201500-bbbb", &[]);
+    late["until"] = json!("2020-01-01T00:00:00+02:00");
+    put(&room, "one", &late, &[]);
+    wait("the late one", || state_of(&one, "one-20261226-201500-bbbb") == "late");
+    put(&room, "one", &job("one-20261226-201500-cccc", &[]), &[]);
+    let mut newer = job("one-20261226-201501-dddd", &[]);
+    newer["replaces"] = json!("one-20261226-201500-cccc");
+    put(&room, "one", &newer, &[]);
+    wait("the older one to go", || state_of(&one, "one-20261226-201500-cccc") == "late");
+    // Not listed, and changed since it was listed: seen when it is their turn.
+    let files: [(&str, &[u8]); 1] = [("files/a.txt", b"right")];
+    put(&room, "one", &job("one-20261226-201500-eeee", &files), &[("files/a.txt", b"wrong")]);
+    put(&room, "one", &job("one-20261226-201500-ffff", &[]), &files);
+    let two = room.start("two");
+    wait("the good one", || state_of(&two, "one-20261226-201501-dddd") == "waiting");
+    assert!(until("the changed one", || why("one-20261226-201500-eeee")).contains("isn't what the list says"));
+    assert!(until("the unlisted one", || why("one-20261226-201500-ffff")).contains("isn't in the list"));
+    wait("an empty outbox", || names(&room.at("one/mailbox/out")).is_empty());
+    assert_eq!(names(&room.at("two/mailbox/in")), ["one-20261226-201501-dddd"]);
+}

@@ -11,13 +11,15 @@ pub mod mailbox;
 pub mod parcel;
 pub mod settings;
 mod talk;
+#[cfg(test)]
+mod tests;
 pub mod wire;
 
 pub use mailbox::Job;
 pub use wire::{Card, Screen, Spoken};
 
 use eframe::egui;
-use keeper::{Event, Keeper};
+use keeper::{Event, Keeper, Place};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,13 +82,15 @@ pub struct Link {
 
 impl Link {
     pub fn start(ctx: egui::Context) -> Self {
-        Self::start_in(ctx, settings::home(), keeper::Place::from_env())
+        Self::start_at(ctx, settings::home(), std::env::var_os("AGENT_DECK_LINK_LOOPBACK").is_some())
     }
 
-    fn start_in(ctx: egui::Context, home: PathBuf, place: keeper::Place) -> Self {
+    /// With files of its own in `home`. `loopback`: within this PC only, to try the link; otherwise only
+    /// between Tailscale addresses.
+    pub fn start_at(ctx: egui::Context, home: PathBuf, loopback: bool) -> Self {
         let shared = Arc::new(Shared { board: Mutex::default(), waiting: AtomicUsize::new(0), ctx });
         let (orders, events) = channel();
-        let keeper = Keeper::new(home, place, shared.clone(), orders.clone());
+        let keeper = Keeper::new(home, Place { loopback }, shared.clone(), orders.clone());
         std::thread::spawn(move || keeper.run(events));
         Self { shared, orders }
     }

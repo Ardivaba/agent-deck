@@ -286,7 +286,7 @@ impl Reader {
         self.stream.set_read_timeout(wait)
     }
 
-    pub fn next(&mut self) -> io::Result<Frame> {
+    pub fn hear(&mut self) -> io::Result<Frame> {
         let mut text = Vec::new();
         loop {
             let sealed = read_raw(&mut self.stream)?;
