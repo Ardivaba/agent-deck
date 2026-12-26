@@ -423,6 +423,10 @@ fn who_has_the_key_can_still_not_do_more_than_the_rules_allow() {
     lie["answers"][1]["ok"] = json!(false);
     assert!(refused(&mut wire, &mut reader, What::Result, lie).contains("not every answer"));
 
+    let mut steers = result(id, "passed", &[]);
+    steers["answers"][0]["said"] = json!("fine\u{1b}]52;c;aGk=\u{7}");
+    assert!(refused(&mut wire, &mut reader, What::Result, steers).contains("control characters"));
+
     // Listed as one thing and sent as another; more than was listed; pieces of nothing.
     for sent in [&b"other"[..], b"far too much"] {
         let file = result(id, "passed", &[("files/a.txt", b"right")]);
@@ -443,10 +447,19 @@ fn who_has_the_key_can_still_not_do_more_than_the_rules_allow() {
     wire.send(&Message::Say { id: "said-0012".into(), text: "x".repeat(5000) }).unwrap();
     assert!(matches!(next_answer(&mut reader), Message::Said { why: Some(_), .. }));
     wire.send(&Message::Talk { whole: true, lines: Vec::new() }).unwrap();
+    wire.send(&Message::Say { id: "said-steer".into(), text: "a\u{1b}[2Jb\u{7}\u{202e}c\r\nd".into() }).unwrap();
+    assert!(matches!(next_answer(&mut reader), Message::Said { why: None, .. }));
+    assert_eq!(room.json("talk/said.json")["said"][1]["text"], "a[2Jbc\nd");
+    let mut turned_away = 0;
+    for i in 0..80 {
+        wire.send(&Message::Say { id: format!("said-many-{i}"), text: "again".into() }).unwrap();
+        turned_away += u32::from(matches!(next_answer(&mut reader), Message::Said { why: Some(w), .. } if w.contains("too many")));
+    }
+    assert!((40..=60).contains(&turned_away), "{turned_away} of 80");
     wire.send(&Message::Unknown).unwrap();
     let said = room.json("talk/said.json");
-    assert_eq!(said["said"].as_array().unwrap().len(), 1);
-    assert_eq!(said["said"][0]["player"], "two");
+    assert_eq!(said["said"].as_array().unwrap().len(), 2 + 80 - turned_away as usize);
+    assert!(said["said"].as_array().unwrap().iter().all(|s| s["player"] == "two"));
 
     // Screens nobody asked for, and looks at panes nobody shows.
     let screen = |pane| Message::Screen(Screen { pane, cols: 80, rows: 24, text: "x".into() });
@@ -470,6 +483,20 @@ fn who_has_the_key_can_still_not_do_more_than_the_rules_allow() {
             break;
         }
     }
+    // A pane that says too much about itself.
+    let mut long = card(7);
+    (long.name, long.title) = ("n".repeat(300_000), "t\u{1b}[31m\nu".into());
+    wire.send(&Message::Panes { panes: vec![] }).unwrap();
+    wait("none", || one.theirs().is_empty());
+    wire.send(&Message::Panes { panes: vec![long] }).unwrap();
+    // Shown again while it is still open there: it is asked for once more.
+    loop {
+        if let Frame::Message(Message::Watch { panes }) = reader.hear().unwrap() {
+            assert_eq!(panes, [7]);
+            break;
+        }
+    }
+    wait("the short name", || one.theirs().first().is_some_and(|c| c.name.len() == 60 && c.title == "t[31m u"));
     // Hidden again: nobody hears of it any more.
     let round = one.watched()[0].1;
     one.set_panes(vec![card(1)]);
@@ -620,4 +647,25 @@ fn agents_give_out_take_and_answer_jobs() {
     alone.unpaired();
     let link = alone.start("one");
     wait("a clear word", || tool(&link, "x", "job_list", json!({})).is_err_and(|e| e.contains("isn't linked")));
+}
+
+#[test]
+fn a_mailbox_can_be_full() {
+    let room = Room::new("full");
+    room.paired(room.port);
+    let (one, two) = (room.start("one"), room.start("two"));
+    wait("the line", || connected(&one) && connected(&two));
+    let big = vec![7u8; 2 << 20];
+    let files: [(&str, &[u8]); 1] = [("files/big.log", &big)];
+    for (id, state) in [("one-20261226-201500-aaaa", "delivered"), ("one-20261226-201501-bbbb", "refused")] {
+        put(&room, "one", &job(id, &files), &files);
+        wait(id, || state_of(&one, id) == state);
+    }
+    assert!(one.jobs()[0].why.contains("full"), "{}", one.jobs()[0].why);
+    for i in 0..50u8 {
+        let id = format!("one-20261226-2016{i:02}-cc{}{}", char::from(b'a' + i / 26), char::from(b'a' + i % 26));
+        put(&room, "one", &job(&id, &[]), &[]);
+    }
+    wait("one too many", || one.jobs().iter().any(|j| j.why.contains("50 jobs wait")));
+    wait("the others", || two.jobs().iter().filter(|j| j.state == "waiting").count() == 50);
 }

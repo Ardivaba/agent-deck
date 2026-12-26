@@ -2,7 +2,7 @@
 //! can show and continue the same one: `chat.json`, written by the agent, and `said.json`, by the people.
 
 use super::settings::write_whole;
-use super::wire::Spoken;
+use super::wire::{Spoken, plain};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -62,7 +62,7 @@ impl Files {
         let mut lines = Vec::new();
         for (list, who, person) in [(&chat["messages"], "from", false), (&said["said"], "player", true)] {
             for v in list.as_array().into_iter().flatten() {
-                let text = |k: &str, most: usize| v[k].as_str().unwrap_or("").chars().take(most).collect::<String>();
+                let text = |k: &str, most: usize| plain(v[k].as_str().unwrap_or(""), most, k == "text");
                 let line = Spoken { id: text("id", 60), from: text(who, 40), text: text("text", 4000), time: text("time", 32), person };
                 if !line.text.is_empty() {
                     lines.push(line);
@@ -102,7 +102,7 @@ impl Files {
             let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
             if self.stamp()[1] == before && write_whole(&path, &text).is_ok() {
                 // Another program may have read the file just before and write it just after.
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::thread::sleep(std::time::Duration::from_millis(25));
                 if read(&path).is_ok_and(|v| v["said"].as_array().is_some_and(|l| l.iter().any(|v| v["id"] == *line.id))) {
                     return Ok(());
                 }

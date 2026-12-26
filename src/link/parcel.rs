@@ -1,7 +1,7 @@
 //! Jobs and results: one folder each, a description (`job.json` or `result.json`) and `files/`.
 //! What is written here is checked twice, before it leaves and before it becomes visible on the other PC.
 
-use super::wire::What;
+use super::wire::{What, steers};
 use chrono::{DateTime, Local};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -229,6 +229,18 @@ fn check_result(v: &Value) -> Check {
     Ok(())
 }
 
+/// No text in it may steer a terminal: agents read these in one.
+fn check_letters(v: &Value) -> Check {
+    match v {
+        Value::String(s) if s.chars().any(|c| steers(c) && !matches!(c, '\r' | '\t')) => {
+            Err(format!("control characters aren't allowed, but there are some in: {}", super::wire::plain(s, 60, false)))
+        }
+        Value::Array(list) => list.iter().try_for_each(check_letters),
+        Value::Object(map) => map.iter().try_for_each(|(k, v)| check_letters(&Value::from(k.as_str())).and_then(|()| check_letters(v))),
+        _ => Ok(()),
+    }
+}
+
 impl Parcel {
     /// Check a description. `from` and `to` are the two PCs as the link knows them, not as the text says.
     pub fn read(what: What, id: &str, json: String, from: &str, to: &str) -> Check<Self> {
@@ -241,6 +253,7 @@ impl Parcel {
         if v["format"] != *format {
             return Err(format!("format: only {format} is known here"));
         }
+        check_letters(v)?;
         // A result carries the id of its job, which the receiver of the result made.
         let maker = if what == What::Job { from } else { to };
         if v["id"] != *id || id_from(id) != Some(maker) {

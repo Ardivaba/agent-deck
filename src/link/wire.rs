@@ -70,6 +70,18 @@ pub struct Screen {
     pub text: String,
 }
 
+/// Characters that steer a terminal or turn the direction of writing. What comes from the other PC is read
+/// in terminals here, too, so none of them gets through, except in a `Screen`.
+pub fn steers(c: char) -> bool {
+    c.is_control() && c != '\n' || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Plain words of at most `most` letters, in one line or several.
+pub fn plain(text: &str, most: usize, lines: bool) -> String {
+    let text = text.replace("\r\n", "\n").replace('\t', " ");
+    text.chars().filter(|c| !steers(*c)).map(|c| if c == '\n' && !lines { ' ' } else { c }).take(most).collect()
+}
+
 /// All there is. Nothing here can start a program, change a setting or type into a pane.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]

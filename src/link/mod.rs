@@ -118,6 +118,11 @@ impl Link {
         self.order(Event::On(on));
     }
 
+    /// Two PCs know each other, whether or not the link is on.
+    pub fn paired(&self) -> bool {
+        self.shared.board().paired
+    }
+
     /// What this PC is called; empty until the user has said it.
     pub fn name(&self) -> String {
         self.shared.board().name.clone()

@@ -4,7 +4,7 @@ use super::mailbox::{Answer, Mailbox, now};
 use super::parcel::{Arriving, Parcel, hex, is_name};
 use super::settings::{Paired, Settings, write_whole};
 use super::talk;
-use super::wire::{self, CHUNK, Frame, Message, Purpose, Reader, Screen, Spoken, What, Wire};
+use super::wire::{self, CHUNK, Frame, Message, Purpose, Reader, Screen, Spoken, What, Wire, plain};
 use super::{Shared, State, tools};
 use serde_json::Value;
 use std::fs::File;
@@ -27,6 +27,8 @@ const SILENT: Duration = Duration::from_secs(20);
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 1000 });
 const PATIENCE: Duration = Duration::from_secs(120);
 const SCREENS: usize = 8 << 20;
+/// Lines the other PC may say at once; one more every other second.
+const WORDS: u32 = 30;
 const OTHER_WINDOW: &str = "Another window of Agent Deck on this PC has the link";
 
 pub enum Event {
@@ -326,6 +328,8 @@ pub struct Keeper {
     arriving: Option<Arriving>,
     files: Option<talk::Files>,
     round: u32,
+    /// How many lines the other PC may say just now, and since when that is so.
+    words: (u32, Instant),
     next_look: Instant,
     trouble: Option<String>,
 }
@@ -355,6 +359,7 @@ impl Keeper {
             arriving: None,
             files: None,
             round: 0,
+            words: (WORDS, now),
             next_look: now,
             trouble: None,
         }
@@ -888,13 +893,19 @@ impl Keeper {
             }
             Message::Refused { what, id, why } => {
                 if self.sending_is(what, &id).is_some() && let (Some(s), Some(mail)) = (self.sending.take(), &mut self.mail) {
-                    mail.refused(what, &s.parcel.id, &why.chars().take(300).collect::<String>());
+                    mail.refused(what, &s.parcel.id, &plain(&why, 300, false));
                     self.next_look = Instant::now();
                 }
             }
             Message::Talk { whole, lines } if !self.keeps_talk() => {
                 let mut all = if whole { Vec::new() } else { self.shared.board().talk.clone() };
-                all.extend(lines);
+                all.extend(lines.into_iter().map(|l| Spoken {
+                    id: plain(&l.id, 60, false),
+                    from: plain(&l.from, 40, false),
+                    text: plain(&l.text, 4000, true),
+                    time: plain(&l.time, 32, false),
+                    person: l.person,
+                }));
                 let extra = all.len().saturating_sub(300);
                 all.drain(..extra);
                 self.new_talk(all);
@@ -902,11 +913,21 @@ impl Keeper {
             Message::Say { id, text } => {
                 let from = self.settings.other.as_ref().map(|o| o.name.clone()).unwrap_or_default();
                 let fits = talk::is_id(&id) && !text.trim().is_empty() && text.len() <= talk::LONGEST;
+                let rested = u32::try_from(self.words.1.elapsed().as_secs() / 2).unwrap_or(WORDS);
+                if rested > 0 {
+                    self.words = ((self.words.0 + rested.min(WORDS)).min(WORDS), Instant::now());
+                }
+                let enough = self.words.0 == 0;
+                self.words.0 = self.words.0.saturating_sub(1);
                 let why = match &self.files {
+                    _ if enough => Some("too many lines at once".into()),
                     None => Some("there is no conversation on the other PC yet".into()),
                     Some(_) if !fits => Some("the line has the wrong form".into()),
                     // Who said it is what the key says, and when is this PC's clock.
-                    Some(files) => files.add(&Spoken { id: id.clone(), from, text, time: now(), person: true }).err(),
+                    Some(files) => {
+                        let text = plain(&text, talk::LONGEST, true);
+                        files.add(&Spoken { id: id.clone(), from, text, time: now(), person: true }).err()
+                    }
                 };
                 self.send(&Message::Said { id, why });
                 self.next_look = Instant::now();
@@ -915,16 +936,26 @@ impl Keeper {
                 self.shared.board().unsent.retain(|l| l.id != id);
                 self.keep_unsent();
                 if let Some(why) = why {
-                    self.say_trouble(format!("What you said wasn't taken: {why}"));
+                    self.say_trouble(format!("What you said wasn't taken: {}", plain(&why, 200, false)));
                 }
             }
             Message::Panes { mut panes } => {
                 panes.truncate(200);
+                for p in &mut panes {
+                    (p.name, p.title, p.status) = (plain(&p.name, 60, false), plain(&p.title, 200, false), plain(&p.status, 12, false));
+                    p.color = p.color.take().map(|c| plain(&c, 12, false));
+                }
                 let mut board = self.shared.board();
+                // Shown again, and still open here: ask for its screen anew.
+                let back = panes.iter().any(|p| board.watch.contains(&p.id) && !board.theirs.iter().any(|t| t.id == p.id));
+                let watch = board.watch.clone();
                 // Hidden over there: what is still on its way from it isn't shown any more.
                 board.screens.retain(|s| panes.iter().any(|p| p.id == s.pane));
                 board.theirs = panes;
                 drop(board);
+                if back {
+                    self.send(&Message::Watch { panes: watch });
+                }
                 self.shared.ctx.request_repaint();
             }
             Message::Watch { panes } => {

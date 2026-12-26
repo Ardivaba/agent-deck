@@ -14,6 +14,8 @@ use std::time::Duration;
 
 pub const WAITING: usize = 50;
 const KEPT: usize = 1000;
+/// How much may lie in `in` altogether.
+const FULL: u64 = if cfg!(test) { 3 << 20 } else { 2 << 30 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
@@ -48,6 +50,12 @@ pub struct Mailbox {
 
 pub fn now() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Everything below a folder, in bytes.
+fn size_of(dir: &Path) -> u64 {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.metadata().map_or(0, |m| if m.is_dir() { size_of(&e.path()) } else { m.len() })).sum()
 }
 
 impl Mailbox {
@@ -222,8 +230,15 @@ impl Mailbox {
             Ok(p) => p,
             Err(why) => return Answer::Refuse(why),
         };
+        let coming: u64 = parcel.items.iter().map(|i| i.size).sum();
         match (what, known) {
             (What::Job, Some(_)) => Answer::Have,
+            (What::Job, None) if self.jobs.values().filter(|j| j.theirs && j.state == "waiting").count() >= WAITING => {
+                Answer::Refuse(format!("{WAITING} jobs wait there already"))
+            }
+            _ if size_of(&self.inbox()) + coming > FULL => {
+                Answer::Refuse(format!("the mailbox there is full ({} MB): old jobs have to be deleted from its folder in", FULL >> 20))
+            }
             (What::Job, None) if moment(&parcel.value["until"]).is_some_and(|t| t < Local::now()) => {
                 Answer::Refuse("past its time".into())
             }

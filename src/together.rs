@@ -76,7 +76,7 @@ impl Together {
             }
             State::Showing { .. } => ("○", palette.ansi[11], "Waiting for the code".into(), "The other PC has to type the code".into()),
             State::Calling => ("○", palette.ansi[11], "Calling…".into(), "Asking the other PC".into()),
-            State::Off if self.link.on() || self.link.name().is_empty() => ("○", dim, "Not connected".into(), "Connect with another Agent Deck".into()),
+            State::Off if !self.link.paired() => ("○", dim, "Not connected".into(), "Connect with another Agent Deck".into()),
             State::Off => ("○", dim, "Link off".into(), "The link to the other PC is switched off".into()),
         };
         let mut job = egui::text::LayoutJob::default();
@@ -127,6 +127,7 @@ impl Together {
                         self.link.cancel();
                     }
                 }
+                State::Off if self.link.paired() => self.switched_off(ui, palette),
                 State::Off => self.unpaired(ui, palette),
             }
             if let Some(why) = self.wrong.clone().or_else(|| self.link.trouble()) {
@@ -139,15 +140,30 @@ impl Together {
         self.window = open;
     }
 
-    fn unpaired(&mut self, ui: &mut Ui, palette: &Palette) {
-        let known = self.link.name();
-        if !self.link.on() && !known.is_empty() {
-            ui.label("The link is switched off. Nothing goes in or out.");
+    fn switched_off(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.label("The link is switched off. Nothing goes in or out.");
+        ui.horizontal(|ui| {
             if ui.button("Switch it on").clicked() {
                 self.link.set_on(true);
             }
-            ui.separator();
+            self.forget(ui, palette, "the other PC");
+        });
+    }
+
+    /// Unpair; only with a second click.
+    fn forget(&mut self, ui: &mut Ui, palette: &Palette, name: &str) {
+        let sure = self.forget.is_some_and(|t| t.elapsed() < SURE);
+        let label = if sure { RichText::new(format!("Really forget {name}?")).color(palette.ansi[9]) } else { RichText::new(format!("Forget {name}")) };
+        if ui.button(label).on_hover_text("You would need a new code to connect again").clicked() {
+            if sure {
+                self.link.forget();
+            }
+            self.forget = if sure { None } else { Some(Instant::now()) };
         }
+    }
+
+    fn unpaired(&mut self, ui: &mut Ui, palette: &Palette) {
+        let known = self.link.name();
         ui.label("Connect your Agent Deck with your friend's: both of you then have the same conversation with the taskmaster.");
         ui.horizontal(|ui| {
             ui.label("This PC is called");
@@ -243,14 +259,7 @@ impl Together {
             if ui.button("Switch the link off").on_hover_text("Nothing goes in or out until you switch it on again").clicked() {
                 self.link.set_on(false);
             }
-            let sure = self.forget.is_some_and(|t| t.elapsed() < SURE);
-            let label = if sure { RichText::new(format!("Really forget {name}?")).color(palette.ansi[9]) } else { RichText::new(format!("Forget {name}")) };
-            if ui.button(label).on_hover_text("You would need a new code to connect again").clicked() {
-                if sure {
-                    self.link.forget();
-                }
-                self.forget = if sure { None } else { Some(Instant::now()) };
-            }
+            self.forget(ui, palette, name);
         });
     }
 
