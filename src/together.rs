@@ -1,6 +1,7 @@
 //! What one sees of the link to the other PC: the sign in the toolbar, the window that connects the two,
 //! and the conversation with the taskmaster.
 
+use crate::helping::{self, Do};
 use crate::link::{Link, Spoken, State};
 use crate::theme::{Palette, mix};
 use eframe::egui::{
@@ -29,7 +30,14 @@ pub struct Together {
     said: String,
     wrong: Option<String>,
     forget: Option<Instant>,
-    folder: Option<Receiver<Option<PathBuf>>>,
+    /// A folder is being chosen: for the helper, or that of the conversation.
+    folder: Option<(bool, Receiver<Option<PathBuf>>)>,
+    /// The window shows what the other PC may do here, not how the two are connected.
+    helping: bool,
+    /// What a second click would take away there.
+    sure: Option<String>,
+    /// The questions that have been seen.
+    asked: Vec<String>,
     copied: Option<Instant>,
 }
 
@@ -49,7 +57,7 @@ pub fn theirs(p: &Palette) -> Color32 {
 
 impl Together {
     pub fn new(link: Link) -> Self {
-        Self { link, window: false, name: String::new(), code: String::new(), said: String::new(), wrong: None, forget: None, folder: None, copied: None }
+        Self { link, window: false, name: String::new(), code: String::new(), said: String::new(), wrong: None, forget: None, folder: None, helping: false, sure: None, asked: Vec::new(), copied: None }
     }
 
     pub fn link(&self) -> &Link {
@@ -82,8 +90,16 @@ impl Together {
         let font = |size| egui::TextFormat::simple(FontId::proportional(size), color);
         job.append(&format!("{dot} "), 0.0, font(12.0));
         job.append(&text, 0.0, egui::TextFormat::simple(FontId::proportional(13.0), if color == dim { dim } else { palette.fg }));
+        let helper = self.link.helper();
+        let asks = !helper.asks.is_empty();
+        if asks || helper.running.is_some() {
+            let (what, color) = if asks { ("asks", palette.ansi[11]) } else { ("runs a test", palette.ansi[10]) };
+            job.append(&format!("  {what}"), 0.0, egui::TextFormat::simple(FontId::proportional(13.0), color));
+        }
+        let tip = if asks { "Something waits for your answer".to_owned() } else { tip };
         if ui.add(Button::new(job).frame(false)).on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.window = !self.window;
+            self.helping |= asks || helper.running.is_some();
         }
 
         let new = if *talk { 0 } else { self.link.unseen() };
@@ -97,10 +113,12 @@ impl Together {
 
     /// The window that connects the two PCs, and shows how it stands.
     pub fn window(&mut self, ctx: &egui::Context, palette: &Palette) {
-        if let Some(folder) = self.folder.as_ref().and_then(|f| f.try_recv().ok()) {
+        if let Some((helper, folder)) = self.folder.as_ref().and_then(|(h, f)| Some((*h, f.try_recv().ok()?))) {
             self.folder = None;
-            if folder.is_some() {
-                self.link.set_talk_folder(folder);
+            match folder {
+                Some(folder) if helper => self.link.add_folder(folder),
+                Some(folder) => self.link.set_talk_folder(Some(folder)),
+                None => {}
             }
         }
         if !self.window {
@@ -109,10 +127,34 @@ impl Together {
         let mut open = true;
         let screen = ctx.content_rect();
         let above = pos2(screen.center().x, screen.min.y + 90.0);
-        egui::Window::new("The other PC").pivot(Align2::CENTER_TOP).default_pos(above).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.set_width(430.0);
-            ui.spacing_mut().item_spacing.y = 8.0;
+        egui::Window::new("The other PC").pivot(Align2::CENTER_TOP).default_pos(above).default_height(screen.height() - 160.0).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let helper = self.link.helper();
             let state = self.link.state();
+            let other = self.other();
+            let both = helper.here && other.is_some();
+            self.helping &= both;
+            ui.set_width(if self.helping { 600.0 } else { 430.0 });
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if let (true, Some(other)) = (both, &other) {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.helping, false, "Connection");
+                    ui.selectable_value(&mut self.helping, true, format!("What {other} may do here"));
+                });
+                ui.separator();
+                if self.helping {
+                    egui::ScrollArea::vertical().max_height(screen.height() - 240.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.set_width(585.0);
+                        for what in helping::page(ui, palette, other, &helper, &mut self.sure) {
+                            self.help(what, ui.ctx());
+                        }
+                        helping::jobs(ui, palette, &self.link.jobs());
+                    });
+                    if let Some(why) = self.link.trouble() {
+                        ui.colored_label(palette.ansi[9], why);
+                    }
+                    return;
+                }
+            }
             match &state {
                 State::Connected { name } => self.paired(ui, palette, &called(name), true),
                 State::Waiting { name } => self.paired(ui, palette, &called(name), false),
@@ -128,6 +170,9 @@ impl Together {
                 }
                 State::Off if self.link.paired() => self.switched_off(ui, palette),
                 State::Off => self.unpaired(ui, palette),
+            }
+            if other.is_some() {
+                helping::jobs(ui, palette, &self.link.jobs());
             }
             if let Some(why) = self.wrong.clone().or_else(|| self.link.trouble()) {
                 ui.colored_label(palette.ansi[9], why);
@@ -249,7 +294,7 @@ impl Together {
                 shown.on_hover_text(f.display().to_string());
             }
             if ui.button(format!("{I_FOLDER} Choose…")).clicked() {
-                self.pick(ui.ctx());
+                self.pick(ui.ctx(), false);
             }
         });
         ui.weak("Only needed on the PC where the taskmaster works.");
@@ -262,19 +307,41 @@ impl Together {
         });
     }
 
-    fn pick(&mut self, ctx: &egui::Context) {
+    fn help(&mut self, what: Do, ctx: &egui::Context) {
+        match what {
+            Do::ChooseFolder => self.pick(ctx, true),
+            Do::RemoveFolder(name) => self.link.remove_folder(&name),
+            Do::Allow(test) => self.link.allow_test(&test),
+            Do::TakeBack(name) => self.link.forget_test(&name),
+            Do::TestsByItself(on) => self.link.set_tests_by_itself(on),
+            Do::UpdatesByItself(on) => self.link.set_updates_by_itself(on),
+            Do::Answer(id, yes) => self.link.answer(&id, yes),
+            Do::Stop => self.link.stop(),
+        }
+    }
+
+    /// Is there a question that wasn't there before? Then the window may call its user.
+    pub fn new_question(&mut self) -> bool {
+        let now: Vec<String> = self.link.helper().asks.into_iter().map(|a| a.id).collect();
+        let new = now.iter().any(|id| !self.asked.contains(id));
+        self.asked = now;
+        new
+    }
+
+    fn pick(&mut self, ctx: &egui::Context, helper: bool) {
         if self.folder.is_some() {
             return;
         }
         let (tx, rx) = channel();
-        let (ctx, start) = (ctx.clone(), self.link.talk_folder());
+        let (ctx, start) = (ctx.clone(), self.link.talk_folder().filter(|_| !helper));
         // On its own thread, so the terminals stay live while the dialog is open.
         std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new().set_title("The folder with chat.json and said.json");
-            let _ = tx.send(start.map_or_else(rfd::FileDialog::new, |s| dialog.set_directory(s)).pick_folder());
+            let title = if helper { "A folder the other PC may bring up to date" } else { "The folder with chat.json and said.json" };
+            let dialog = rfd::FileDialog::new().set_title(title);
+            let _ = tx.send(if let Some(s) = start { dialog.set_directory(s) } else { dialog }.pick_folder());
             ctx.request_repaint();
         });
-        self.folder = Some(rx);
+        self.folder = Some((helper, rx));
     }
 
     /// The conversation: the same one on both PCs and in the game.
@@ -358,12 +425,13 @@ impl Together {
 }
 
 /// Only in test builds: two links inside this PC that talk to each other, to try and to picture the window
-/// without a second PC. `AGENT_DECK_DEMO` says what to show: code, enter, wait, talk, or unpaired.
+/// without a second PC. `AGENT_DECK_DEMO` says what to show: unpaired, code, talk, wait, panes, private, helper.
 #[cfg(debug_assertions)]
 pub struct Demo {
     pub what: String,
     friend: Option<Link>,
     entered: bool,
+    entered_page: bool,
     /// The round of the made-up screen that was sent last.
     shown: Option<u32>,
     names: String,
@@ -413,7 +481,7 @@ impl Demo {
         }
         let mut together = Together::new(link);
         together.window = !matches!(what.as_str(), "talk" | "panes" | "private");
-        Some((Self { what, friend: Some(friend), entered: false, shown: None, names: String::new(), started: Instant::now() }, together))
+        Some((Self { what, friend: Some(friend), entered: false, entered_page: false, shown: None, names: String::new(), started: Instant::now() }, together))
     }
 
     pub fn step(&mut self, together: &mut Together) {
@@ -460,6 +528,10 @@ impl Demo {
                     friend.send_screen(Screen { pane, cols: 110, rows: 32, text: text.into() });
                 }
             }
+        }
+        if self.what == "helper" && !self.entered_page && together.other().is_some() {
+            self.entered_page = true;
+            together.helping = true;
         }
         if self.what == "wait" && matches!(together.link.state(), State::Connected { .. }) {
             self.friend = None;
