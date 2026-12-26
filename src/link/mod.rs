@@ -6,6 +6,7 @@
 //! What a message can do is all in `wire::Message`. Nothing that arrives is run, typed into a pane or
 //! taken as a setting: words are shown, jobs and results become files, screens are pictures.
 
+pub mod helper;
 mod keeper;
 pub mod mailbox;
 pub mod parcel;
@@ -16,6 +17,7 @@ pub mod tools;
 mod tests;
 pub mod wire;
 
+pub use helper::{Helper, Test};
 pub use mailbox::Job;
 pub use wire::{Card, Screen, Spoken};
 
@@ -55,6 +57,7 @@ struct Board {
     unseen: usize,
     folder: Option<PathBuf>,
     jobs: Vec<Job>,
+    helper: Helper,
     /// What this PC shows, and which of it the other one has open, each with its round.
     mine: Vec<Card>,
     watched: Vec<(u64, u32)>,
@@ -195,6 +198,46 @@ impl Link {
 
     pub fn jobs(&self) -> Vec<Job> {
         self.shared.board().jobs.clone()
+    }
+
+    // ---- The helper, on the PC that takes jobs. Only the window calls these; no tool and no message does. ----
+
+    pub fn helper(&self) -> Helper {
+        self.shared.board().helper.clone()
+    }
+
+    pub fn add_folder(&self, path: PathBuf) {
+        self.order(Event::AddFolder(path));
+    }
+
+    pub fn remove_folder(&self, name: &str) {
+        self.order(Event::RemoveFolder(name.into()));
+    }
+
+    /// Put a test on the fixed list, just as `Helper::offered` showed it.
+    pub fn allow_test(&self, test: &Test) {
+        self.order(Event::Allow(test.clone()));
+    }
+
+    pub fn forget_test(&self, name: &str) {
+        self.order(Event::ForgetTest(name.into()));
+    }
+
+    pub fn set_tests_by_itself(&self, on: bool) {
+        self.order(Event::TestsByThemselves(on));
+    }
+
+    pub fn set_updates_by_itself(&self, on: bool) {
+        self.order(Event::UpdatesByThemselves(on));
+    }
+
+    /// Yes or no to something in `Helper::asks`.
+    pub fn answer(&self, id: &str, yes: bool) {
+        self.order(Event::Answer(id.into(), yes));
+    }
+
+    pub fn stop(&self) {
+        self.order(Event::StopHelper);
     }
 
     /// Run one of the agents' tools (`tools::NAMES`) for the pane called `by`, and send what came of it.

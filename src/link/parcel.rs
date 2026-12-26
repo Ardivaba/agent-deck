@@ -187,6 +187,7 @@ fn check_job(v: &Value, items: &[Item]) -> Check {
         return Err("wants: any of numbers, log, pictures, film".into());
     }
     one_of(v, "urgent", &["now", "today", "night"])?;
+    super::helper::Wish::read(&v["helper"])?;
     let needs = &v["needs"];
     if needs["minutes"].as_u64().is_none() || needs["games"].as_u64().is_none() || !needs["alone"].is_boolean() {
         return Err("needs: minutes, games, card and alone".into());

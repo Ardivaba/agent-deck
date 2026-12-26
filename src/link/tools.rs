@@ -1,6 +1,7 @@
 //! What agents can do with jobs: give one out, see the list, take one, answer it. These only read and
 //! write the mailbox, on the keeper's thread. Who asks is known by the pane's token, not by what it says.
 
+use super::helper::{self, Outcome, Wish};
 use super::mailbox::Mailbox;
 use super::parcel::{Parcel, hash, hex};
 use super::wire::What;
@@ -8,6 +9,9 @@ use chrono::Local;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Who answers for the helper.
+const HELPER: &str = "helper";
 
 pub const NAMES: [&str; 4] = ["job_send", "job_list", "job_take", "job_result"];
 
@@ -94,7 +98,37 @@ fn fill(head: &mut Map<String, Value>, args: &Map<String, Value>, fields: &[&str
     Ok(())
 }
 
-pub fn call(mail: Option<&mut Mailbox>, tool: &str, args: &Value, by: &str) -> Reply {
+/// The helper takes a job, or turns it down.
+pub fn helper_takes(mail: &mut Mailbox, id: &str) -> Result<(), String> {
+    let mut taken = head(What::Result, id, mail, HELPER);
+    taken.insert("state".into(), json!("taken"));
+    put(mail, What::Result, id, taken.into(), &Value::Null)?;
+    mail.answered(id, "taken");
+    Ok(())
+}
+
+pub fn helper_answers(mail: &mut Mailbox, id: &str, o: &Outcome) -> Result<(), String> {
+    let mut result = head(What::Result, id, mail, HELPER);
+    let answers = helper::answers(o, mail.asked(id).unwrap_or(1));
+    for (key, value) in [("state", json!(o.state)), ("answers", answers), ("tried", json!(o.tried)), ("not_tried", json!(o.not_tried))] {
+        result.insert(key.into(), value);
+    }
+    let files: Vec<Value> = o.out.iter().flat_map(|out| helper::files_of(out)).map(|(from, i)| json!({"from": from, "as": i.path})).collect();
+    let mut whole = result.clone();
+    if o.numbers.is_object() {
+        whole.insert("numbers".into(), o.numbers.clone());
+    }
+    // What the test left may be unfit to be sent. The answer itself has to go in any case.
+    put(mail, What::Result, id, whole.into(), &json!(files)).or_else(|why| {
+        result.insert("not_tried".into(), json!(super::wire::plain(&format!("{} (its files or numbers couldn't be sent: {why})", o.not_tried), 4000, true)));
+        put(mail, What::Result, id, result.into(), &Value::Null)
+    })?;
+    mail.answered(id, o.state);
+    Ok(())
+}
+
+/// `can`: what the helper on the other PC can do, as far as it is known.
+pub fn call(mail: Option<&mut Mailbox>, can: &Value, tool: &str, args: &Value, by: &str) -> Reply {
     let mail = mail.ok_or("this PC isn't linked with another one")?;
     let args = match args {
         Value::Object(m) => m.clone(),
@@ -109,6 +143,7 @@ pub fn call(mail: Option<&mut Mailbox>, tool: &str, args: &Value, by: &str) -> R
             "other_pc": mail.other(),
             "you_can": if mail.gives() { "give out jobs" } else { "take jobs and answer them" },
             "jobs": mail.list().iter().take(60).collect::<Vec<_>>(),
+            "helper_there": if mail.gives() { can.clone() } else { Value::Null },
             "note": WISH,
         })),
         "job_send" => {
@@ -128,7 +163,16 @@ pub fn call(mail: Option<&mut Mailbox>, tool: &str, args: &Value, by: &str) -> R
             ] {
                 job.insert(key.into(), value);
             }
-            let fields = ["title", "project", "base", "change", "try", "right_if", "wants", "urgent", "needs", "until", "replaces"];
+            let known = |list: &str, name: &str| can[list].as_array().is_none_or(|l| l.iter().any(|n| n == name));
+            let missing = match Wish::read(args.get("helper").unwrap_or(&Value::Null))? {
+                Some(Wish::Test(name)) if !known("tests", &name) => Some(name),
+                Some(Wish::Update(names)) => names.into_iter().find(|n| !known("folders", n)),
+                _ => None,
+            };
+            if let Some(name) = missing {
+                return Err(format!("the helper on the other PC doesn't know '{name}'; it has {can}"));
+            }
+            let fields = ["title", "project", "base", "change", "try", "right_if", "wants", "urgent", "needs", "until", "replaces", "helper"];
             fill(&mut job, &args, &fields)?;
             put(mail, What::Job, &id, job.into(), files)?;
             Ok(json!({"id": id, "state": "waiting", "note": "It goes as soon as the other PC is there. Don't wait for it; look with job_list."}))
@@ -138,6 +182,9 @@ pub fn call(mail: Option<&mut Mailbox>, tool: &str, args: &Value, by: &str) -> R
             let job = mail.job(id).filter(|j| j.theirs).ok_or("there is no such job to take")?;
             if job.state != "waiting" {
                 return Err(format!("this job is {} already", job.state));
+            }
+            if mail.read(id).is_some_and(|j| !j["helper"].is_null()) {
+                return Err("this job is for the helper of this PC, not for an agent".into());
             }
             let dir = mail.inbox().join(id);
             let text = fs::read_to_string(dir.join("job.json")).map_err(|_| "its folder is gone")?;
@@ -151,6 +198,9 @@ pub fn call(mail: Option<&mut Mailbox>, tool: &str, args: &Value, by: &str) -> R
         "job_result" => {
             let id = id.ok_or("id is missing")?;
             let job = mail.job(id).filter(|j| j.theirs).ok_or("there is no such job to answer")?;
+            if mail.read(id).is_some_and(|j| !j["helper"].is_null()) {
+                return Err("the helper of this PC answers this job".into());
+            }
             if !["waiting", "taken"].contains(&job.state.as_str()) {
                 return Err(format!("this job is {} already", job.state));
             }

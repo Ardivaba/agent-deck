@@ -187,6 +187,7 @@ dependencies = [
  "sha2",
  "snow",
  "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

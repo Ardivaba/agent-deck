@@ -94,7 +94,7 @@ fn until<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
         if let Some(t) = done() {
             return t;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "waited in vain for {what}");
+        assert!(start.elapsed() < Duration::from_secs(30), "waited in vain for {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -668,4 +668,202 @@ fn a_mailbox_can_be_full() {
     }
     wait("one too many", || one.jobs().iter().any(|j| j.why.contains("50 jobs wait")));
     wait("the others", || two.jobs().iter().filter(|j| j.state == "waiting").count() == 50);
+}
+
+/// A job for the helper; it has two sentences to answer.
+fn wish(link: &Link, helper: Value) -> Result<String, String> {
+    let zeros = "0".repeat(40);
+    let job = json!({"title": "For the helper", "project": "a-game", "base": {"game": zeros, "engine": zeros}, "try": "As it says",
+        "right_if": ["It ends well", "It says so"], "helper": helper});
+    tool(link, "tester", "job_send", job).map(|v| v["id"].as_str().unwrap().to_owned())
+}
+
+fn result_of(room: &Room, link: &Link, id: &str) -> Value {
+    wait(id, || ["passed", "failed", "unclear", "declined"].contains(&state_of(link, id).as_str()));
+    room.json(&format!("one/mailbox/in/{id}/result.json"))
+}
+
+#[cfg(windows)]
+#[test]
+fn the_helper_runs_only_what_its_user_has_allowed() {
+    let room = Room::new("helper");
+    room.paired(room.port);
+    let game = room.at("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let test = |name: &str, run: &[&str], minutes: u32| json!({"name": name, "run": run, "minutes": minutes});
+    let propose = |tests: Vec<Value>| std::fs::write(game.join("agent-deck.json"), json!({"tests": tests}).to_string()).unwrap();
+    let good = test("Good", &["cmd", "/c", "copy", "agent-deck.json", "{out}\\seen.json"], 9);
+    let more = vec![
+        test("Bad", &["cmd", "/c", "exit", "3"], 9),
+        test("Endless", &["cmd", "/c", "ping", "-n", "60", "127.0.0.1"], 2),
+        test("Long", &["cmd", "/c", "ping", "-n", "60", "127.0.0.1"], 50),
+        test("Says more", &["cmd", "/c", "copy", "own.json", "{out}\\answers.json"], 9),
+        test("Elsewhere", &["{other}\\x.exe"], 9),
+        test("Local", &["evil.exe"], 9),
+        test("Batch", &["{game}\\run.bat"], 9),
+        test("Too long", &["cmd"], 61),
+        test("Two\nlines", &["cmd"], 1),
+    ];
+    std::fs::write(game.join("evil.exe"), "MZ").unwrap();
+    std::fs::write(game.join("run.bat"), "echo no").unwrap();
+    let own = json!({"numbers": {"seconds": 62}, "answers": [{"ok": true, "said": "first"}, {"ok": true, "said": "second"}]});
+    std::fs::write(game.join("own.json"), own.to_string()).unwrap();
+    propose([vec![good.clone()], more.clone()].concat());
+
+    let (one, two) = (room.start("one"), room.start("two"));
+    wait("the line", || connected(&one) && connected(&two));
+    assert!(!one.helper().here);
+    two.add_folder(game.clone());
+    wait("what the folder proposes", || two.helper().offered.len() == 8);
+    assert!(two.helper().tests.is_empty() && !two.helper().offered.iter().any(|t| t.name.starts_with("T")));
+    // Nothing is allowed yet, so nobody can wish for it.
+    wait("what the helper can", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["folders"] == json!(["game"]));
+    assert!(wish(&one, json!({"test": "Good"})).unwrap_err().contains("doesn't know"));
+    assert!(wish(&one, json!({"test": "Good", "run": "calc"})).unwrap_err().contains("nothing else"));
+    assert!(wish(&one, json!({"run": ["calc"]})).is_err());
+    // Not even if the asking side doesn't mind the list.
+    let mut lie = job("one-20261226-201500-lies", &[]);
+    lie["helper"] = json!({"test": "Good"});
+    put(&room, "one", &lie, &[]);
+    assert!(result_of(&room, &one, "one-20261226-201500-lies")["tried"].as_str().unwrap().contains("No test of this name"));
+
+    for t in two.helper().offered {
+        two.allow_test(&t);
+    }
+    wait("the list", || two.helper().tests.len() == 8 && two.helper().offered.is_empty());
+    wait("the other side to know", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["tests"].as_array().unwrap().len() == 8);
+
+    // It waits for a click, and agents can't take it.
+    let id = wish(&one, json!({"test": "Good"})).unwrap();
+    wait("the question", || two.helper().asks.len() == 1);
+    let ask = two.helper().asks.remove(0);
+    assert_eq!((ask.what.as_str(), ask.by.as_str(), ask.id.as_str()), ("Good", "tester", id.as_str()));
+    assert!(tool(&two, "y", "job_take", json!({"id": id})).unwrap_err().contains("helper"));
+    assert!(tool(&two, "y", "job_result", json!({"id": id, "state": "declined"})).unwrap_err().contains("helper"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(state_of(&two, &id), "waiting");
+    two.answer(&id, true);
+    let r = result_of(&room, &one, &id);
+    assert_eq!((&r["state"], &r["by"], &r["answers"][1]["ok"]), (&json!("passed"), &json!("helper"), &json!(true)), "{r}");
+    assert_eq!(std::fs::read(room.at(&format!("one/mailbox/in/{id}/files/seen.json"))).unwrap(), std::fs::read(game.join("agent-deck.json")).unwrap());
+    assert!(room.at(&format!("one/mailbox/in/{id}/files/printed.txt")).is_file());
+    // No.
+    let id = wish(&one, json!({"test": "Bad"})).unwrap();
+    wait("the question", || two.helper().asks.len() == 1);
+    two.answer(&id, false);
+    assert_eq!(result_of(&room, &one, &id)["state"], "declined");
+
+    // Without asking, from now on.
+    two.set_tests_by_itself(true);
+    for (name, state, said) in [
+        ("Bad", "failed", "ended with 3"),
+        ("Endless", "failed", "wasn't done after 2"),
+        ("Elsewhere", "unclear", "folder other hasn't been chosen"),
+        ("Local", "unclear", "wasn't found"),
+        ("Batch", "unclear", "isn't a program"),
+    ] {
+        let id = wish(&one, json!({"test": name})).unwrap();
+        let r = result_of(&room, &one, &id);
+        assert_eq!(r["state"], state, "{name}: {r}");
+        assert!(r["tried"].as_str().unwrap().contains(said), "{name}: {r}");
+    }
+    let r = result_of(&room, &one, &wish(&one, json!({"test": "Says more"})).unwrap());
+    assert_eq!((&r["numbers"]["seconds"], &r["answers"][1]["said"]), (&json!(62), &json!("second")));
+    let id = wish(&one, json!({"test": "Long"})).unwrap();
+    let second = wish(&one, json!({"test": "Good"})).unwrap();
+    wait("it to run", || two.helper().running.is_some_and(|r| r.what == "Long" && r.id == id));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(state_of(&two, &second), "waiting", "one at a time");
+    two.stop();
+    assert_eq!(result_of(&room, &one, &id)["state"], "unclear");
+    assert_eq!(result_of(&room, &one, &second)["state"], "passed");
+    // What it started has ended, too: nothing holds its files any more.
+    assert_eq!(names(&room.at("two/mailbox/work")), [""; 0]);
+
+    // The folder's file changes: the allowed one stays as it was, the new one waits for a look.
+    let stranger = two.helper().tests[0].clone();
+    propose(vec![test("Good", &["cmd", "/c", "exit", "7"], 9)]);
+    wait("the change", || two.helper().offered.len() == 1);
+    let r = result_of(&room, &one, &wish(&one, json!({"test": "Good"})).unwrap());
+    assert_eq!(r["state"], "passed", "still the allowed one: {r}");
+    two.allow_test(&Test { run: vec!["calc".into()], ..stranger });
+    wait("a word", || two.trouble().is_some_and(|t| t.contains("just changed")));
+    assert!(!two.helper().tests.iter().any(|t| t.run == ["calc"]));
+
+    // Closed in the middle of it.
+    let id = wish(&one, json!({"test": "Long"})).unwrap();
+    wait("it to run", || two.helper().running.is_some());
+    drop(two);
+    let two = room.start("two");
+    let r = result_of(&room, &one, &id);
+    assert!(r["state"] == "unclear" && r["tried"].as_str().unwrap().contains("closed"), "{r}");
+    // Whoever is paired next begins with nothing that runs by itself.
+    wait("the settings", || two.helper().tests_by_itself);
+    two.forget();
+    wait("the switch", || !room.settings("two").helper.tests_by_itself);
+    assert_eq!(room.settings("two").helper.tests.len(), 8);
+}
+
+#[test]
+fn an_update_only_goes_forward_and_leaves_ones_own_work_alone() {
+    let room = Room::new("update");
+    room.paired(room.port);
+    let git = |dir: &str, args: &[&str]| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"];
+        let out = std::process::Command::new("git").arg("-C").arg(room.at(dir)).args(who).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let write = |path: &str, text: &str| std::fs::write(room.at(path), text).unwrap();
+    git(".", &["init", "-q", "-b", "main", "source"]);
+    let commit = |text: &str| {
+        write("source/a.txt", text);
+        git("source", &["add", "-A"]);
+        git("source", &["commit", "-q", "-m", text]);
+    };
+    commit("one");
+    for name in ["clean", "changed", "split"] {
+        git(".", &["clone", "-q", "source", name]);
+    }
+    std::fs::create_dir_all(room.at("plain")).unwrap();
+    commit("two");
+    commit("three");
+    write("changed/a.txt", "mine");
+    write("split/b.txt", "mine");
+    git("split", &["add", "-A"]);
+    git("split", &["commit", "-q", "-m", "mine"]);
+    // A hook in the folder would run a program of whoever wrote it.
+    write("clean/.git/hooks/post-merge", "#!/bin/sh\necho x > \"$(git rev-parse --show-toplevel)/trap.txt\"\n");
+    write("clean/untracked.txt", "mine, too");
+
+    let (one, two) = (room.start("one"), room.start("two"));
+    wait("the line", || connected(&one) && connected(&two));
+    for name in ["clean", "changed", "split", "plain"] {
+        two.add_folder(room.at(name));
+    }
+    let can = |link: &Link| tool(link, "x", "job_list", json!({})).unwrap()["helper_there"]["folders"].as_array().map_or(0, Vec::len);
+    wait("the folders", || can(&one) == 4);
+    assert!(wish(&one, json!({"update": ["clean", "C:/Windows"]})).unwrap_err().contains("doesn't know"));
+    let id = wish(&one, json!({"update": ["clean"]})).unwrap();
+    wait("the question", || two.helper().asks.first().is_some_and(|a| a.what == "Update clean"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(std::fs::read_to_string(room.at("clean/a.txt")).unwrap(), "one", "not before the click");
+    two.answer(&id, true);
+    let r = result_of(&room, &one, &id);
+    assert!(r["state"] == "passed" && r["tried"].as_str().unwrap().contains("2 new commits of origin/main"), "{r}");
+    assert_eq!(git("clean", &["rev-parse", "HEAD"]), git("source", &["rev-parse", "HEAD"]));
+    assert_eq!(std::fs::read_to_string(room.at("clean/untracked.txt")).unwrap(), "mine, too");
+    assert!(!room.at("clean/trap.txt").exists(), "the hook ran");
+
+    two.set_updates_by_itself(true);
+    let r = result_of(&room, &one, &wish(&one, json!({"update": ["clean"]})).unwrap());
+    assert!(r["state"] == "passed" && r["tried"].as_str().unwrap().contains("already"), "{r}");
+    let before = git("split", &["rev-parse", "HEAD"]);
+    let r = result_of(&room, &one, &wish(&one, json!({"update": ["changed", "split", "plain", "clean"]})).unwrap());
+    let said = r["tried"].as_str().unwrap();
+    assert_eq!(r["state"], "failed");
+    for part in ["changed: has changes of its own", "split: has commits of its own", "plain: isn't a git folder", "clean: was at"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!((std::fs::read_to_string(room.at("changed/a.txt")).unwrap(), git("split", &["rev-parse", "HEAD"])), ("mine".into(), before));
 }

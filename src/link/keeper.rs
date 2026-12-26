@@ -1,5 +1,6 @@
 //! The keeper: the one thread that holds the line, the pairing and the files.
 
+use super::helper::{Ask, Folder, Helper, Outcome, Running, Test, Wish};
 use super::mailbox::{Answer, Mailbox, now};
 use super::parcel::{Arriving, Parcel, hex, is_name};
 use super::settings::{Paired, Settings, write_whole};
@@ -44,6 +45,15 @@ pub enum Event {
     Panes,
     Watch,
     Screen(Screen, u32),
+    AddFolder(PathBuf),
+    RemoveFolder(String),
+    Allow(Test),
+    ForgetTest(String),
+    TestsByThemselves(bool),
+    UpdatesByThemselves(bool),
+    Answer(String, bool),
+    StopHelper,
+    Helped(String, Outcome),
     Tool { by: String, tool: String, args: Value, reply: SyncSender<Result<Value, String>> },
     Quit,
     /// From the threads that knock and answer.
@@ -330,6 +340,11 @@ pub struct Keeper {
     round: u32,
     /// How many lines the other PC may say just now, and since when that is so.
     words: (u32, Instant),
+    /// Jobs for the helper that haven't been begun, and whether the user has said yes to them.
+    wishes: Vec<(String, Wish, bool)>,
+    helping: Option<(Running, Arc<AtomicBool>)>,
+    /// What the helper on the other PC can do.
+    can: Value,
     next_look: Instant,
     trouble: Option<String>,
 }
@@ -360,6 +375,9 @@ impl Keeper {
             files: None,
             round: 0,
             words: (WORDS, now),
+            wishes: Vec::new(),
+            helping: None,
+            can: Value::Null,
             next_look: now,
             trouble: None,
         }
@@ -421,6 +439,7 @@ impl Keeper {
         put!(paired, self.settings.other.is_some());
         put!(folder, self.settings.talk_folder.clone());
         put!(trouble, self.trouble.clone());
+        put!(helper, self.helper());
         put!(jobs, self.mail.as_ref().map(Mailbox::list).unwrap_or_default());
         drop(board);
         if changed {
@@ -473,10 +492,132 @@ impl Keeper {
                 Err(e) => self.say_trouble(format!("The mailbox can't be opened: {e}")),
             }
         }
+        self.find_wishes();
         let folder = self.settings.talk_folder.clone().filter(|_| self.keeps_talk());
         if self.files.as_ref().map(|f| f.folder().to_path_buf()) != folder {
             self.files = folder.map(talk::Files::new);
             self.shared.board().talk.clear();
+        }
+    }
+
+    // ---- The helper ------------------------------------------------------------------------
+
+    fn helper(&self) -> Helper {
+        if !self.takes_jobs() {
+            return Helper::default();
+        }
+        let allowed = &self.settings.helper;
+        let asks = self.wishes.iter().filter(|(_, wish, yes)| !yes && !self.by_itself(wish)).filter_map(|(id, wish, _)| {
+            let job = self.mail.as_ref()?.job(id)?;
+            Some(Ask { id: id.clone(), title: job.title.clone(), by: job.by.clone(), what: wish.words() })
+        });
+        Helper {
+            here: true,
+            folders: allowed.folders.iter().map(|(name, path)| Folder { name: name.clone(), path: path.clone() }).collect(),
+            tests: allowed.tests.clone(),
+            offered: allowed.offered(),
+            tests_by_itself: allowed.tests_by_itself,
+            updates_by_itself: allowed.updates_by_itself,
+            asks: asks.collect(),
+            running: self.helping.as_ref().map(|(r, _)| r.clone()),
+        }
+    }
+
+    fn takes_jobs(&self) -> bool {
+        self.settings.other.as_ref().is_some_and(|o| o.address.is_some())
+    }
+
+    fn by_itself(&self, wish: &Wish) -> bool {
+        match wish {
+            Wish::Test(_) => self.settings.helper.tests_by_itself,
+            Wish::Update(_) => self.settings.helper.updates_by_itself,
+        }
+    }
+
+    /// Jobs for the helper that lie there already. One it had begun when the window was closed is answered.
+    fn find_wishes(&mut self) {
+        self.wishes.clear();
+        if !self.takes_jobs() {
+            return;
+        }
+        let Some(mail) = &mut self.mail else { return };
+        let wish = |mail: &Mailbox, id: &str| Wish::read(&mail.read(id)?["helper"]).ok().flatten();
+        for job in mail.theirs("waiting") {
+            if let Some(wish) = wish(mail, &job.id) {
+                self.wishes.push((job.id, wish, false));
+            }
+        }
+        for job in mail.theirs("taken") {
+            let running = self.helping.as_ref().is_some_and(|(r, _)| r.id == job.id);
+            if !running && wish(mail, &job.id).is_some() {
+                let mut o = Outcome::new("unclear", "Agent Deck was closed on this PC before it was done");
+                o.not_tried = "The rest of it".into();
+                let _ = tools::helper_answers(mail, &job.id, &o);
+            }
+        }
+    }
+
+    /// Begin the next thing that may be begun. One at a time.
+    fn help(&mut self) {
+        let allowed = self.settings.helper.clone();
+        // What isn't on the list is turned down without asking anybody.
+        let unknown = |wish: &Wish| matches!(wish, Wish::Test(name) if !allowed.tests.iter().any(|t| t.name == *name));
+        // A newer job may have taken the place of one that waits.
+        let mail = self.mail.as_ref();
+        self.wishes.retain(|(id, ..)| mail.is_some_and(|m| m.job(id).is_some_and(|j| j.state == "waiting")));
+        let next = self.wishes.iter().position(|(_, wish, yes)| *yes || self.by_itself(wish) || unknown(wish));
+        let (Some(at), None, Some(mail)) = (next, &self.helping, &mut self.mail) else { return };
+        let (id, wish, _) = self.wishes.remove(at);
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = self.home.join("mailbox/work").join(&id);
+        let _ = std::fs::remove_dir_all(&out);
+        if unknown(&wish) {
+            let _ = tools::helper_answers(mail, &id, &allowed.do_it(&wish, &out, &stop));
+            return;
+        }
+        if let Err(why) = tools::helper_takes(mail, &id) {
+            return self.say_trouble(format!("The helper can't take {id}: {why}"));
+        }
+        let minutes = match &wish {
+            Wish::Test(name) => allowed.tests.iter().find(|t| t.name == *name).map_or(1, |t| t.minutes),
+            Wish::Update(names) => 5 * names.len() as u32,
+        };
+        self.helping = Some((Running { id: id.clone(), what: wish.words(), since: Instant::now(), minutes }, stop.clone()));
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let _ = events.send(Event::Helped(id, allowed.do_it(&wish, &out, &stop)));
+        });
+    }
+
+    fn helped(&mut self, id: &str, outcome: &Outcome) {
+        self.helping = None;
+        if let Some(mail) = &mut self.mail
+            && let Err(why) = tools::helper_answers(mail, id, outcome)
+        {
+            self.say_trouble(format!("The helper's answer to {id} couldn't be written: {why}"));
+        }
+        if let Some(out) = &outcome.out {
+            let _ = std::fs::remove_dir_all(out);
+        }
+    }
+
+    fn helped_without(&mut self, id: &str, outcome: &Outcome) {
+        if let Some(mail) = &mut self.mail {
+            let _ = tools::helper_answers(mail, id, outcome);
+        }
+    }
+
+    fn allowed_changed(&mut self) {
+        self.save();
+        self.say_can();
+        self.next_look = Instant::now();
+    }
+
+    fn say_can(&mut self) {
+        if self.takes_jobs() {
+            let (tests, folders) = (&self.settings.helper.tests, &self.settings.helper.folders);
+            let can = Message::Can { tests: tests.iter().map(|t| t.name.clone()).collect(), folders: folders.keys().cloned().collect() };
+            self.send(&can);
         }
     }
 
@@ -529,6 +670,7 @@ impl Keeper {
         if let Some(lines) = self.files.as_mut().and_then(talk::Files::news) {
             self.new_talk(lines);
         }
+        self.help();
         let free = self.line.is_some() && self.sending.is_none();
         if let Some(parcel) = self.mail.as_mut().and_then(|m| m.next(free)) {
             let offer = Message::Offer { what: parcel.what, id: parcel.id.clone(), json: parcel.json.clone() };
@@ -613,6 +755,11 @@ impl Keeper {
             }
             Event::Forget => {
                 self.settings.other = None;
+                // Whoever is paired next begins with nothing that runs by itself.
+                (self.settings.helper.tests_by_itself, self.settings.helper.updates_by_itself) = (false, false);
+                if let Some((_, stop)) = &self.helping {
+                    stop.store(true, Ordering::Relaxed);
+                }
                 self.trouble = None;
                 self.save();
                 self.hang_up();
@@ -654,8 +801,63 @@ impl Keeper {
                     self.send(&Message::Screen(screen));
                 }
             }
+            Event::AddFolder(path) => {
+                if let Err(why) = self.settings.helper.add_folder(path) {
+                    self.say_trouble(why);
+                }
+                self.allowed_changed();
+            }
+            Event::RemoveFolder(name) => {
+                self.settings.helper.folders.remove(&name);
+                self.settings.helper.tests.retain(|t| t.folder != name);
+                self.allowed_changed();
+            }
+            // Only in the form in which it was shown: the file may have changed since.
+            Event::Allow(test) => {
+                if self.settings.helper.offered().contains(&test) {
+                    self.settings.helper.tests.retain(|t| t.name != test.name);
+                    self.settings.helper.tests.push(test);
+                    self.allowed_changed();
+                } else {
+                    self.say_trouble("This test has just changed. Look at it again");
+                }
+            }
+            Event::ForgetTest(name) => {
+                self.settings.helper.tests.retain(|t| t.name != name);
+                self.allowed_changed();
+            }
+            Event::TestsByThemselves(on) => {
+                self.settings.helper.tests_by_itself = on;
+                self.allowed_changed();
+            }
+            Event::UpdatesByThemselves(on) => {
+                self.settings.helper.updates_by_itself = on;
+                self.allowed_changed();
+            }
+            Event::Answer(id, yes) => {
+                if let Some(at) = self.wishes.iter().position(|w| w.0 == id) {
+                    if yes {
+                        self.wishes[at].2 = true;
+                    } else {
+                        self.wishes.remove(at);
+                        let mut o = Outcome::new("declined", "The user of this PC said no");
+                        o.not_tried = "All of it".into();
+                        self.helped_without(&id, &o);
+                    }
+                }
+                self.next_look = Instant::now();
+            }
+            Event::StopHelper => {
+                if let Some((_, stop)) = &self.helping {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+            Event::Helped(id, outcome) => {
+                self.helped(&id, &outcome);
+                self.next_look = Instant::now();
+            }
             Event::Tool { by, tool, args, reply } => {
-                let _ = reply.send(tools::call(self.mail.as_mut(), &tool, &args, &by));
+                let _ = reply.send(tools::call(self.mail.as_mut(), &self.can, &tool, &args, &by));
                 self.next_look = Instant::now();
             }
             Event::WrongTry => {
@@ -842,6 +1044,7 @@ impl Keeper {
             (board.mine.clone(), board.watch.clone(), board.talk.clone(), board.unsent.clone())
         };
         self.send(&Message::Hello { name: self.settings.name.clone() });
+        self.say_can();
         self.send(&Message::Panes { panes: mine });
         self.send(&Message::Watch { panes: watch });
         if self.files.is_some() {
@@ -857,6 +1060,7 @@ impl Keeper {
     fn hang_up(&mut self) {
         self.line = None;
         self.sending = None;
+        self.can = Value::Null;
         if let Some(arriving) = self.arriving.take() {
             arriving.give_up();
         }
@@ -939,6 +1143,10 @@ impl Keeper {
                     self.say_trouble(format!("What you said wasn't taken: {}", plain(&why, 200, false)));
                 }
             }
+            Message::Can { tests, folders } if !self.takes_jobs() => {
+                let names = |list: Vec<String>| list.iter().take(50).map(|n| plain(n, 60, false)).collect::<Vec<_>>();
+                self.can = serde_json::json!({"tests": names(tests), "folders": names(folders)});
+            }
             Message::Panes { mut panes } => {
                 panes.truncate(200);
                 for p in &mut panes {
@@ -975,7 +1183,7 @@ impl Keeper {
                 self.shared.ctx.request_repaint();
             }
             Message::Screen(screen) => self.screen(screen),
-            Message::Talk { .. } | Message::Hello { .. } | Message::Here | Message::Key { .. } | Message::Kept { .. } | Message::Unknown => {}
+            Message::Can { .. } | Message::Talk { .. } | Message::Hello { .. } | Message::Here | Message::Key { .. } | Message::Kept { .. } | Message::Unknown => {}
         }
     }
 
@@ -1054,6 +1262,9 @@ impl Keeper {
         let answer = match arriving.finish() {
             Ok(parcel) => {
                 mail.arrived(&parcel);
+                if let Ok(Some(wish)) = Wish::read(&parcel.value["helper"]) {
+                    self.wishes.push((id.clone(), wish, false));
+                }
                 Message::Got { what, id }
             }
             Err(e) => Message::Refused { what, id, why: format!("it couldn't be stored: {e}") },

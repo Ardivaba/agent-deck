@@ -103,6 +103,8 @@ pub enum Message {
     Talk { whole: bool, lines: Vec<Spoken> },
     Say { id: String, text: String },
     Said { id: String, why: Option<String> },
+    /// What the helper on this side can do: names only.
+    Can { tests: Vec<String>, folders: Vec<String> },
     /// The panes this side shows; empty if it shows none.
     Panes { panes: Vec<Card> },
     /// The panes of the other side that are open here. Only their screens are sent.

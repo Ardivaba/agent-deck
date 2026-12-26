@@ -301,6 +301,18 @@ impl Mailbox {
         self.jobs.get(id)
     }
 
+    /// Jobs from the other PC in this state, the oldest first.
+    pub fn theirs(&self, state: &str) -> Vec<Job> {
+        let mut all: Vec<Job> = self.jobs.values().filter(|j| j.theirs && j.state == state).cloned().collect();
+        all.sort_by(|a, b| a.when.cmp(&b.when).then_with(|| a.id.cmp(&b.id)));
+        all
+    }
+
+    /// The description of a job that has come.
+    pub fn read(&self, id: &str) -> Option<Value> {
+        serde_json::from_str(&fs::read_to_string(self.inbox().join(id).join("job.json")).ok()?).ok()
+    }
+
     /// Jobs that still have to go out.
     pub fn waiting(&self) -> usize {
         self.jobs.values().filter(|j| !j.theirs && j.state == "waiting").count()

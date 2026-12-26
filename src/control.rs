@@ -378,6 +378,10 @@ pub fn tools() -> Value {
                 "card": {"enum": ["any", "nvidia", "amd"]}, "alone": {"type": "boolean", "description": "Nothing else may run beside it"}},
                 "required": ["minutes", "games", "card", "alone"]},
             "until": {"type": "string", "description": "After this time it is no use any more, e.g. 2026-12-26T20:15:00+02:00"},
+            "helper": {"type": "object", "description": "For the helper on the other PC instead of an agent: \
+                {\"test\": name} runs a test from its fixed list, {\"update\": [folders]} brings folders to their newest state. \
+                job_list says under helper_there what it has", "properties": {"test": {"type": "string"},
+                "update": {"type": "array", "items": {"type": "string"}}}},
             "replaces": {"type": "string", "description": "Id of an older job this one makes needless"},
             "files": files,
         }), &["title", "project", "base", "try", "right_if"]),

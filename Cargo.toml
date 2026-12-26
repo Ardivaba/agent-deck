@@ -22,6 +22,15 @@ sha2 = "0.11.3"
 snow = "0.10"
 socket2 = { version = "0.6.7", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 # Backtraces only: much faster to link than full debug info.
 [profile.dev]
 debug = "line-tables-only"
