@@ -1,9 +1,10 @@
 //! The window: toolbar, sidebar, tiled panes, and the actions agents can call.
 
-use crate::control::{Call, INSTRUCTIONS, Reply, Server};
+use crate::control::{Call, INSTRUCTIONS, Reply, SESSION_REPORT, Server};
 use crate::fonts::Fonts;
 use crate::ghost::{Ghost, Stop, Target};
 use crate::layout::{Dir, Handle, Node, PRESETS, PaneId, Side, neighbor};
+use crate::resume::{self, Start};
 use crate::session::{Session, SessionEvent, Status};
 use crate::theme::{Config, Kind, PANE_COLORS, PaneSpec, Palette, Scheme, Workspace, hex, mix, parse_color};
 use crate::view;
@@ -15,7 +16,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const HEADER: f32 = 28.0;
 
@@ -28,7 +29,7 @@ const I_CLOSE: &str = "\u{ea76}";
 const I_MAX: &str = "\u{eb4c}";
 const I_RESTORE: &str = "\u{eb4d}";
 const I_MAGIC: &str = "\u{f0674}";
-const I_PALETTE: &str = "\u{f03d8}";
+const I_SETTINGS: &str = "\u{f0493}";
 const I_SIDEBAR: &str = "\u{ebf3}";
 const I_ADD: &str = "\u{ea60}";
 const I_GRID: &str = "\u{f0570}";
@@ -47,6 +48,7 @@ fn kind_icon(kind: Kind) -> &'static str {
 struct Pane {
     spec: PaneSpec,
     session: Result<Session, String>,
+    started: SystemTime,
     close_armed: Option<Instant>,
 }
 
@@ -105,6 +107,8 @@ struct Ask {
 
 pub struct App {
     config: Config,
+    /// Folder given on the command line: used by this window without changing the default.
+    start_dir: Option<PathBuf>,
     saved: Config,
     next_save: Instant,
     fonts: Fonts,
@@ -135,9 +139,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, dir: Option<PathBuf>) -> Result<Self, String> {
         let (mut config, warning) = Config::load();
         let saved = config.clone();
-        if let Some(d) = dir.or_else(|| config.directory.clone().filter(|d| d.is_dir())).or_else(std::env::home_dir) {
-            config.directory = Some(d);
-        }
+        config.directory = config.directory.filter(|d| d.is_dir()).or_else(std::env::home_dir);
         let (server, server_warning) = match Server::start(cc.egui_ctx.clone()) {
             Ok(s) => (Some(s), None),
             Err(e) => (None, Some(format!("AI control is off: {e}"))),
@@ -148,6 +150,7 @@ impl App {
         fonts.sync(&cc.egui_ctx);
         Ok(Self {
             config,
+            start_dir: dir,
             saved,
             next_save: Instant::now(),
             fonts,
@@ -174,7 +177,7 @@ impl App {
     }
 
     fn directory(&self) -> PathBuf {
-        self.config.directory.clone().unwrap_or_default()
+        self.start_dir.clone().or_else(|| self.config.directory.clone()).unwrap_or_default()
     }
 
     fn say(&mut self, message: impl Into<String>) {
@@ -183,10 +186,10 @@ impl App {
 
     // ---- Panes -----------------------------------------------------------------------------
 
-    fn spawn(&mut self, spec: &PaneSpec, ctx: &egui::Context) -> Result<Session, String> {
+    fn spawn(&mut self, spec: &PaneSpec, start: &Start, ctx: &egui::Context) -> Result<Session, String> {
         self.generation += 1;
         let events = self.events.0.clone();
-        Session::spawn(spec, &self.config, self.server.as_ref(), events, ctx.clone(), self.generation)
+        Session::spawn(spec, &self.config, start, self.server.as_ref(), events, ctx.clone(), self.generation)
     }
 
     /// The least used pane color, so new panes are easy to tell apart.
@@ -213,6 +216,7 @@ impl App {
             scheme: None,
             font_family: None,
             font_size: None,
+            session: None,
         };
         let place = place.or_else(|| {
             let target = self.focused?;
@@ -220,7 +224,7 @@ impl App {
             let wide = rect.is_none_or(|r| r.width() > r.height() * 1.3);
             Some((target, if wide { Side::Right } else { Side::Down }))
         });
-        self.add(spec, ctx);
+        self.add(spec, &Start::Fresh, ctx);
         match &mut self.layout {
             Some(tree) => {
                 if !place.is_some_and(|(target, side)| tree.insert(target, id, side)) {
@@ -234,10 +238,58 @@ impl App {
         id
     }
 
-    fn add(&mut self, spec: PaneSpec, ctx: &egui::Context) {
+    fn add(&mut self, spec: PaneSpec, start: &Start, ctx: &egui::Context) {
         self.next_id = self.next_id.max(spec.id + 1);
-        let session = self.spawn(&spec, ctx);
-        self.panes.insert(spec.id, Pane { spec, session, close_armed: None });
+        let started = SystemTime::now();
+        let session = self.spawn(&spec, start, ctx);
+        self.panes.insert(spec.id, Pane { spec, session, started, close_armed: None });
+    }
+
+    /// Start a pane again where its agent left off.
+    fn reopen(&mut self, mut spec: PaneSpec, ctx: &egui::Context) {
+        let start = self.continuation(&spec);
+        spec.session = match &start {
+            Start::Session(id) => Some(id.clone()),
+            _ => None,
+        };
+        self.add(spec, &start, ctx);
+    }
+
+    fn continuation(&self, spec: &PaneSpec) -> Start {
+        let known = spec.session.clone().filter(|id| resume::is_session_id(id));
+        let mut others = self.panes.values().filter(|p| p.spec.id != spec.id && p.spec.kind == spec.kind);
+        match spec.kind {
+            Kind::Shell => Start::Fresh,
+            Kind::Claude => {
+                let projects = resume::claude_projects();
+                match known {
+                    Some(id) if resume::claude_has_session(&projects, &id) => Start::Session(id),
+                    Some(_) => Start::Fresh,
+                    // Saved without a session id: only one pane per folder can take "the latest".
+                    None if others.any(|p| p.spec.cwd == spec.cwd) => Start::Fresh,
+                    None if resume::claude_has_any(&projects, &spec.cwd) => Start::Latest,
+                    None => Start::Fresh,
+                }
+            }
+            Kind::Codex => {
+                let taken: Vec<String> = others.filter_map(|p| p.spec.session.clone()).collect();
+                known
+                    .or_else(|| resume::codex_latest(&resume::codex_sessions(), &spec.cwd, None, &taken))
+                    .map_or(Start::Fresh, Start::Session)
+            }
+        }
+    }
+
+    /// Codex has no way to report its conversation, so look for the file it creates on the first prompt.
+    fn find_codex_sessions(&mut self) {
+        let mut taken: Vec<String> = self.panes.values().filter_map(|p| p.spec.session.clone()).collect();
+        for pane in self.panes.values_mut() {
+            if pane.spec.kind == Kind::Codex && pane.spec.session.is_none() {
+                let sessions = resume::codex_sessions();
+                pane.spec.session = resume::codex_latest(&sessions, &pane.spec.cwd, Some(pane.started), &taken);
+                taken.extend(pane.spec.session.clone());
+            }
+        }
     }
 
     fn close(&mut self, id: PaneId) {
@@ -271,8 +323,10 @@ impl App {
         let Some(ws) = self.config.workspace.clone() else { return };
         let ids: Vec<PaneId> = ws.panes.iter().map(|p| p.id).collect();
         let tree = Node::from_json(&ws.layout, &ids).ok().or_else(|| Node::preset("grid", &ids));
-        for spec in ws.panes {
-            self.add(spec, ctx);
+        // Panes with a known conversation go first, so a guess never takes theirs.
+        let (known, unknown): (Vec<_>, Vec<_>) = ws.panes.into_iter().partition(|p| p.session.is_some());
+        for spec in known.into_iter().chain(unknown) {
+            self.reopen(spec, ctx);
         }
         self.focused = ids.first().copied();
         self.layout = tree;
@@ -286,7 +340,7 @@ impl App {
             Action::Close(id) => self.request_close(id),
             Action::Restart(id) => {
                 if let Some(spec) = self.panes.get(&id).map(|p| p.spec.clone()) {
-                    self.add(spec, ctx);
+                    self.reopen(spec, ctx);
                 }
             }
             Action::Focus(id) => {
@@ -340,6 +394,7 @@ impl App {
                 recent.insert(0, dir.clone());
                 recent.truncate(10);
                 self.config.directory = Some(dir);
+                self.start_dir = None;
             }
             Action::RestoreWorkspace => self.restore_workspace(ctx),
             Action::Ask(prompt) => self.start_ask(prompt, ctx),
@@ -494,6 +549,13 @@ impl App {
         let get = |k: &str| args.get(k).unwrap_or(&Value::Null);
         match call.tool.as_str() {
             "get_state" => return Ok(self.state(call.pane)),
+            SESSION_REPORT => {
+                let id = get("session").as_str().filter(|id| resume::is_session_id(id)).ok_or("bad session id")?;
+                let pane = call.pane.and_then(|p| self.panes.get_mut(&p)).ok_or("no such pane")?;
+                if pane.spec.kind == Kind::Claude {
+                    pane.spec.session = Some(id.to_owned());
+                }
+            }
             "set_pane" => {
                 let id = self.resolve_pane(get("pane"), call.pane)?;
                 // Validate everything on a copy first, so a bad field changes nothing.
@@ -737,7 +799,7 @@ impl App {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let look = icon_button(ui, I_PALETTE, "Appearance");
+                let look = icon_button(ui, I_SETTINGS, "Settings");
                 if look.clicked() {
                     self.appearance_open = !self.appearance_open;
                 }
@@ -819,7 +881,7 @@ impl App {
 
     fn welcome(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() / 2.0 - 130.0).max(10.0));
+            ui.add_space((ui.available_height() / 2.0 - 155.0).max(10.0));
             ui.label(RichText::new("Agent Deck").size(30.0).strong());
             ui.add_space(4.0);
             ui.label(format!("New panes open in {}", self.directory().display()));
@@ -829,6 +891,12 @@ impl App {
                 if ui.add_sized([240.0, 34.0], egui::Button::new(text)).clicked() {
                     actions.push(Action::Open(kind));
                 }
+            }
+            ui.add_space(12.0);
+            let text = RichText::new(format!("{I_FOLDER}  Set default folder…")).size(15.0);
+            let folder = ui.add_sized([240.0, 34.0], egui::Button::new(text));
+            if folder.on_hover_text("New panes open here, also the next time you start").clicked() {
+                actions.push(Action::PickFolder);
             }
             if let Some(ws) = &self.config.workspace {
                 ui.add_space(12.0);
@@ -1159,7 +1227,7 @@ impl App {
         let schemes = self.config.schemes();
         let default_family = self.fonts.default_family();
         let corner = ctx.content_rect().right_top() + vec2(-12.0, 44.0);
-        egui::Window::new("Appearance").pivot(Align2::RIGHT_TOP).default_pos(corner).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Settings").pivot(Align2::RIGHT_TOP).default_pos(corner).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let c = &mut self.config;
             egui::Grid::new("appearance").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 ui.label("Color scheme");
@@ -1188,6 +1256,9 @@ impl App {
                     ui.end_row();
                 }
             });
+            ui.separator();
+            ui.checkbox(&mut c.claude_skip_permissions, "Claude skips permission prompts")
+                .on_hover_text("Starts Claude with --dangerously-skip-permissions. Applies to panes opened from now on.");
         });
         self.appearance_open = open;
     }
@@ -1265,6 +1336,7 @@ impl eframe::App for App {
         }
         if Instant::now() > self.next_save {
             self.next_save = Instant::now() + Duration::from_secs(2);
+            self.find_codex_sessions();
             self.save_if_changed();
         }
         ctx.request_repaint_after(Duration::from_secs(5));

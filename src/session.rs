@@ -1,6 +1,7 @@
 //! One pane's program: its PTY, terminal state and activity status.
 
 use crate::control::{HARMLESS_TOOLS, Server};
+use crate::resume::{Start, is_session_id};
 use crate::theme::{Config, Kind, PaneSpec, Palette};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -125,6 +126,7 @@ impl Session {
     pub fn spawn(
         spec: &PaneSpec,
         config: &Config,
+        start: &Start,
         server: Option<&Server>,
         events: Sender<SessionEvent>,
         ctx: egui::Context,
@@ -143,7 +145,7 @@ impl Session {
             pty: Arc::default(),
             shared: shared.clone(),
         };
-        let options = pty_options(spec, config, server).map_err(|e| e.to_string())?;
+        let options = pty_options(spec, config, start, server).map_err(|e| e.to_string())?;
         let pty = tty::new(&options, size, spec.id)
             .map_err(|e| format!("could not start {}: {e}", spec.kind.label()))?;
         let term_config = TermConfig { scrolling_history: 20_000, ..Default::default() };
@@ -340,7 +342,39 @@ impl Drop for Session {
     }
 }
 
-fn pty_options(spec: &PaneSpec, config: &Config, server: Option<&Server>) -> std::io::Result<tty::Options> {
+/// An agent's command line, with the flags that continue its conversation.
+fn agent_command(kind: Kind, config: &Config, start: &Start) -> String {
+    let session = match start {
+        Start::Session(id) if is_session_id(id) => Some(id),
+        _ => None,
+    };
+    match kind {
+        Kind::Shell => config.shell_command.clone(),
+        Kind::Claude => {
+            let mut command = config.claude_command.clone();
+            const SKIP: &str = "--dangerously-skip-permissions";
+            if config.claude_skip_permissions && !command.contains(SKIP) {
+                command = format!("{command} {SKIP}");
+            }
+            match (session, start) {
+                (Some(id), _) => format!("{command} --resume {id}"),
+                (None, Start::Latest) => format!("{command} --continue"),
+                _ => command,
+            }
+        }
+        Kind::Codex => match session {
+            Some(id) => format!("{} resume {id}", config.codex_command),
+            None => config.codex_command.clone(),
+        },
+    }
+}
+
+fn pty_options(
+    spec: &PaneSpec,
+    config: &Config,
+    start: &Start,
+    server: Option<&Server>,
+) -> std::io::Result<tty::Options> {
     let quote = |p: &Path| format!("\"{}\"", p.display());
     let mut env = std::collections::HashMap::from([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -351,22 +385,21 @@ fn pty_options(spec: &PaneSpec, config: &Config, server: Option<&Server>) -> std
         env.insert("AGENT_DECK_INSTANCE".into(), instance.display().to_string());
     }
     // Agents get the window controls for this session only; no global config is touched.
+    let agent = agent_command(spec.kind, config, start);
     let command = match (spec.kind, server) {
-        (Kind::Shell, _) => config.shell_command.clone(),
-        (Kind::Claude, None) => config.claude_command.clone(),
-        (Kind::Codex, None) => config.codex_command.clone(),
+        (Kind::Shell, _) | (_, None) => agent,
         (Kind::Claude, Some(server)) => {
             let allowed = HARMLESS_TOOLS.map(|t| format!("mcp__agent-deck__{t}")).join(",");
             let mcp = server.claude_mcp_config(Some(spec.id))?;
-            format!("{} --mcp-config={} --allowedTools={allowed}", config.claude_command, quote(&mcp))
+            let settings = server.claude_settings(spec.id)?;
+            format!("{agent} --mcp-config={} --settings={} --allowedTools={allowed}", quote(&mcp), quote(&settings))
         }
         (Kind::Codex, Some(server)) => {
             let instance = server.instance_file(Some(spec.id))?;
             let exe = std::env::current_exe()?;
             // TOML literal strings, so Windows paths need no escaping.
             format!(
-                "{} -c \"mcp_servers.agent-deck.command='{}'\" -c \"mcp_servers.agent-deck.args=['mcp','--instance','{}']\"",
-                config.codex_command,
+                "{agent} -c \"mcp_servers.agent-deck.command='{}'\" -c \"mcp_servers.agent-deck.args=['mcp','--instance','{}']\"",
                 exe.display(),
                 instance.display()
             )
@@ -415,6 +448,22 @@ mod tests {
     use alacritty_terminal::index::{Column, Point};
 
     #[test]
+    fn agents_continue_their_conversation() {
+        let id = "01a2a9a6-8079-7e53-b276-5ac1675dc49d";
+        let mut config = Config::default();
+        let run = |c: &Config, kind, start: Start| agent_command(kind, c, &start);
+        assert_eq!(run(&config, Kind::Claude, Start::Fresh), "claude");
+        assert_eq!(run(&config, Kind::Codex, Start::Session(id.into())), format!("codex resume {id}"));
+        assert_eq!(run(&config, Kind::Claude, Start::Session("x & calc".into())), "claude");
+        config.claude_skip_permissions = true;
+        let skip = "claude --dangerously-skip-permissions";
+        assert_eq!(run(&config, Kind::Claude, Start::Latest), format!("{skip} --continue"));
+        assert_eq!(run(&config, Kind::Claude, Start::Session(id.into())), format!("{skip} --resume {id}"));
+        config.claude_command = skip.into();
+        assert_eq!(run(&config, Kind::Claude, Start::Fresh), skip);
+    }
+
+    #[test]
     fn split_program_handles_quotes() {
         assert_eq!(split_program("pwsh -NoLogo -x"), ("pwsh".into(), vec!["-NoLogo -x".into()]));
         assert_eq!(split_program("\"C:\\a b\\x.exe\""), ("\"C:\\a b\\x.exe\"".into(), vec![]));
@@ -431,9 +480,10 @@ mod tests {
             scheme: None,
             font_family: None,
             font_size: None,
+            session: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        (Session::spawn(&spec, &config, None, tx, egui::Context::default(), 3).unwrap(), rx)
+        (Session::spawn(&spec, &config, &Start::Fresh, None, tx, egui::Context::default(), 3).unwrap(), rx)
     }
 
     #[test]

@@ -3,9 +3,15 @@
 One window for many Claude Code, Codex and shell sessions. Panes are tiled, resizable, color coded,
 and the agents in them can rearrange and restyle the window for you.
 
+On Windows, run `agent-deck.exe` in this folder. Or build it yourself:
+
     cargo run --release -- [directory]
 
 The project pins its own Rust toolchain in `rust-toolchain.toml`.
+
+`publish.ps1` rebuilds `agent-deck.exe`. That works while Agent Deck is open, as does `git pull`: the file
+only starts a copy of itself in `%LOCALAPPDATA%\agent-deck\run`, so it is never locked. Open windows keep
+their version until they are restarted.
 
 ## Using it
 
@@ -22,6 +28,13 @@ The project pins its own Rust toolchain in `rust-toolchain.toml`.
 | Move focus | Ctrl+Shift+arrows, Ctrl+Tab |
 | Grid / even sizes | Ctrl+Shift+G / Ctrl+Shift+E |
 | Font size | Ctrl+plus / minus / 0 for all panes, Ctrl+wheel for one |
+
+"Reopen last workspace" on the start screen brings back the panes with their conversations, and so does Restart.
+Each Claude pane remembers exactly which conversation it was in, also after `/clear`. Codex panes remember the
+one they started with; after `/new` in Codex, the older one is reopened.
+
+The gear in the top bar has the fonts and colors, and a switch to start Claude with
+`--dangerously-skip-permissions`. It is off by default.
 
 Mouse: drag selects, double-click selects a word, triple-click a line, Alt+drag a block. Ctrl+click opens
 links. Programs that use the mouse get it; hold Shift to select or open the menu anyway. Ctrl+C copies when
@@ -60,8 +73,10 @@ closed. `claude_command`, `codex_command` and `shell_command` take extra flags, 
 - `session.rs`: PTY, terminal state (`alacritty_terminal`), activity status
 - `view.rs`, `boxdraw.rs`, `input.rs`: painting, mouse and keyboard
 - `layout.rs`: the tiling tree
+- `detach.rs`: lets the root `agent-deck.exe` be replaced while it runs
 - `ghost.rs`: the AI pointer
 - `control.rs`: MCP server, CLI and socket; the tools themselves run in `app.rs`
+- `resume.rs`: finds the agents' conversations on disk
 - `theme.rs`, `fonts.rs`: schemes, settings, fonts
 
 `assets/SymbolsNerdFontMono-Regular.ttf` is from Nerd Fonts (MIT, license alongside).

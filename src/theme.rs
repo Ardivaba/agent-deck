@@ -252,6 +252,9 @@ pub struct PaneSpec {
     pub font_family: Option<String>,
     #[serde(default)]
     pub font_size: Option<f32>,
+    /// The agent's conversation, continued when the pane is reopened.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,6 +277,8 @@ pub struct Config {
     pub claude_command: String,
     pub codex_command: String,
     pub shell_command: String,
+    /// Start Claude with --dangerously-skip-permissions.
+    pub claude_skip_permissions: bool,
     pub directory: Option<PathBuf>,
     pub recent_directories: Vec<PathBuf>,
     pub workspace: Option<Workspace>,
@@ -296,6 +301,7 @@ impl Default for Config {
             } else {
                 "exec \"${SHELL:-/bin/sh}\"".into()
             },
+            claude_skip_permissions: false,
             directory: None,
             recent_directories: Vec::new(),
             workspace: None,

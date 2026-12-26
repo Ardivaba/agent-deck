@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use agent_deck::{app, control};
+use agent_deck::{app, control, detach};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -8,6 +8,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("mcp") => control::run_mcp(&args[1..]),
+        Some("hook") => control::run_hook(&args[1..]),
+        _ if detach::hand_over(&args) => Ok(()),
         dir => run_window(dir.map(PathBuf::from)),
     };
     if let Err(e) = result {

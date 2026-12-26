@@ -100,6 +100,22 @@ impl Server {
         std::fs::write(&path, config.to_string())?;
         Ok(path)
     }
+
+    /// Write a `--settings` file whose hook tells this window which conversation the pane is in.
+    /// Claude runs it on start, `/clear` and `/resume`; it adds to the user's own hooks.
+    pub fn claude_settings(&self, pane: u64) -> std::io::Result<PathBuf> {
+        let instance = self.instance_file(Some(pane))?;
+        let path = instance.with_extension("settings.json");
+        // Hooks may run in bash, where backslashes would be escapes.
+        let quote = |p: &Path| {
+            let p = p.display().to_string().replace('\\', "/");
+            if p.contains(' ') { format!("\"{p}\"") } else { p }
+        };
+        let command = format!("{} hook --instance {}", quote(&std::env::current_exe()?), quote(&instance));
+        let hook = json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]});
+        std::fs::write(&path, json!({"hooks": {"SessionStart": [hook]}}).to_string())?;
+        Ok(path)
+    }
 }
 
 impl Drop for Server {
@@ -175,6 +191,18 @@ pub fn run_ctl(args: &[String]) -> Result<(), String> {
     println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
     Ok(())
 }
+
+/// `agent-deck hook --instance FILE`: run by Claude's SessionStart hook, with its JSON on stdin.
+pub fn run_hook(args: &[String]) -> Result<(), String> {
+    let path = args.iter().position(|a| a == "--instance").and_then(|i| args.get(i + 1));
+    let input = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?;
+    let input: Value = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+    let report = json!({"session": input["session_id"]});
+    call(&load_instance(path.map(Path::new))?, SESSION_REPORT, report).map(|_| ())
+}
+
+/// Internal call made by the hook; not offered to agents as a tool.
+pub const SESSION_REPORT: &str = "report_session";
 
 /// `agent-deck mcp [--instance FILE]`: newline-delimited JSON-RPC over stdio.
 pub fn run_mcp(args: &[String]) -> Result<(), String> {

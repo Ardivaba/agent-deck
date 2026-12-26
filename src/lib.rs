@@ -1,10 +1,12 @@
 pub mod app;
 mod boxdraw;
 pub mod control;
+pub mod detach;
 mod fonts;
 mod ghost;
 mod input;
 mod layout;
+mod resume;
 mod session;
 mod theme;
 mod view;
