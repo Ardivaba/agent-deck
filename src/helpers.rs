@@ -109,11 +109,14 @@ impl Helper {
     }
 }
 
-/// Which helper is to do a job: the one named at the beginning of its title in brackets, or anybody.
+/// Which helper is to do a job, by the beginning of its title in brackets.
 #[derive(Debug, PartialEq, Eq)]
 pub enum For {
     Anybody,
-    Number(u8),
+    /// `[Helper 2]`: that one if it is free, else any other.
+    First(u8),
+    /// `[only Helper 2]`: it waits for that one.
+    Only(u8),
     /// Somebody else, or the program that runs the fixed tests.
     Nobody,
 }
@@ -124,10 +127,39 @@ pub fn meant_for(job: &Job) -> For {
     }
     let Some(rest) = job.title.trim_start().strip_prefix('[') else { return For::Anybody };
     let who = rest.split(']').next().unwrap_or("").trim().to_ascii_lowercase();
+    let (only, who) = who.strip_prefix("only ").map_or((false, who.as_str()), |w| (true, w.trim_start()));
     match who.strip_prefix("helper").map(|n| n.trim().parse()) {
-        Some(Ok(n)) => For::Number(n),
+        Some(Ok(n)) if only => For::Only(n),
+        Some(Ok(n)) => For::First(n),
         _ => For::Nobody,
     }
+}
+
+/// Who of the free ones begins which of the waiting jobs. What is urgent comes first, then what has waited longest. A
+/// job waits for a busy helper only if it says so: with others idle beside it, it would wait for nothing.
+pub fn share<'a>(waiting: &[&'a Job], free: &[u8]) -> Vec<(u8, &'a Job)> {
+    let mut free = free.to_vec();
+    free.sort_unstable();
+    let mut order: Vec<&Job> = waiting.to_vec();
+    order.sort_by(|a, b| (a.rank(), &a.when).cmp(&(b.rank(), &b.when)));
+    let mut given: Vec<(u8, &Job)> = Vec::new();
+    for urgency in order.chunk_by(|a, b| a.rank() == b.rank()) {
+        // Those that are named get theirs first, so that nobody else's job takes a helper from them.
+        for named in [true, false] {
+            for job in urgency {
+                let at = match meant_for(job) {
+                    _ if given.iter().any(|(_, g)| g.id == job.id) => None,
+                    For::First(n) | For::Only(n) if named => free.iter().position(|f| *f == n),
+                    For::Anybody | For::First(_) if !named && !free.is_empty() => Some(0),
+                    _ => None,
+                };
+                if let Some(at) = at {
+                    given.push((free.remove(at), job));
+                }
+            }
+        }
+    }
+    given
 }
 
 #[cfg(test)]
@@ -161,13 +193,34 @@ mod tests {
     #[test]
     fn a_title_says_who_is_meant() {
         let job = |title: &str| Job { title: title.into(), theirs: true, ..Default::default() };
-        assert_eq!(meant_for(&job("[Helper 3] Does it hold?")), For::Number(3));
-        assert_eq!(meant_for(&job(" [helper 3]x")), For::Number(3));
+        assert_eq!(meant_for(&job("[Helper 3] Does it hold?")), For::First(3));
+        assert_eq!(meant_for(&job(" [helper 3]x")), For::First(3));
+        assert_eq!(meant_for(&job("[only Helper 3] x")), For::Only(3));
+        assert_eq!(meant_for(&job("[Only  helper 3] x")), For::Only(3));
+        assert_eq!(meant_for(&job("[only] x")), For::Nobody);
         assert_eq!(meant_for(&job("Does it hold?")), For::Anybody);
         assert_eq!(meant_for(&job("[Claude 2] x")), For::Nobody);
         assert_eq!(meant_for(&job("[Helper x] y")), For::Nobody);
         assert_eq!(meant_for(&Job { helper: true, ..job("Room 1") }), For::Nobody);
         assert_eq!(meant_for(&Job { theirs: false, ..job("mine") }), For::Nobody);
+    }
+
+    #[test]
+    fn nobody_waits_for_a_busy_one_while_another_is_free() {
+        let job = |id: &str, title: &str, urgent: &str| Job { id: id.into(), title: title.into(), urgent: urgent.into(), when: id.into(), theirs: true, ..Default::default() };
+        let shared = |jobs: &[Job], free: &[u8]| -> Vec<String> { share(&jobs.iter().collect::<Vec<_>>(), free).iter().map(|(n, j)| format!("{}:{n}", j.id)).collect() };
+        // Its own helper is free: that one, whoever else is; and a job for anybody leaves it alone.
+        assert_eq!(shared(&[job("a", "any", "today"), job("b", "[Helper 1] x", "today")], &[2, 1]), ["b:1", "a:2"]);
+        // It is busy: another one, unless the job wants to wait.
+        assert_eq!(shared(&[job("a", "[Helper 2] x", "today")], &[1, 3]), ["a:1"]);
+        assert_eq!(shared(&[job("a", "[only Helper 2] x", "today")], &[1, 3]), [""; 0]);
+        // Two for the same: the older one gets it, the other goes elsewhere.
+        assert_eq!(shared(&[job("b", "[Helper 2] x", "today"), job("a", "[Helper 2] x", "today")], &[1, 2]), ["a:2", "b:1"]);
+        // What is urgent takes the last free one, even from a named job for the night.
+        assert_eq!(shared(&[job("a", "[Helper 1] x", "night"), job("b", "any", "now")], &[1]), ["b:1"]);
+        // From before jobs said how urgent they are: like today.
+        assert_eq!(shared(&[job("a", "any", "night"), job("b", "any", ""), job("c", "any", "today")], &[1, 2]), ["b:1", "c:2"]);
+        assert_eq!(shared(&[job("a", "[Claude 2] x", "now")], &[1]), [""; 0]);
     }
 
     #[test]

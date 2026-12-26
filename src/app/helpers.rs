@@ -188,19 +188,12 @@ impl App {
         if calls && !ctx.input(|i| i.focused) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
-        free.sort_unstable();
         let begun: Vec<String> = self.panes.values().filter_map(|p| p.spec.helper.as_ref()?.job.clone()).collect();
-        let mut waiting: Vec<&Job> = jobs.iter().filter(|j| j.state == "waiting" && !begun.contains(&j.id)).collect();
-        waiting.sort_by(|a, b| a.when.cmp(&b.when));
-        for job in waiting {
-            let at = match helpers::meant_for(job) {
-                For::Anybody => (!free.is_empty()).then_some(0),
-                For::Number(n) => free.iter().position(|(number, _)| *number == n),
-                For::Nobody => None,
-            };
-            if let Some(at) = at {
-                let (_, id) = free.remove(at);
-                self.begin_job(id, &job.id, ctx);
+        let waiting: Vec<&Job> = jobs.iter().filter(|j| j.state == "waiting" && !begun.contains(&j.id)).collect();
+        let numbers: Vec<u8> = free.iter().map(|(number, _)| *number).collect();
+        for (number, job) in helpers::share(&waiting, &numbers) {
+            if let Some((_, id)) = free.iter().find(|(n, _)| *n == number) {
+                self.begin_job(*id, &job.id, ctx);
             }
         }
     }

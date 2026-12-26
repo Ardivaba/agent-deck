@@ -363,7 +363,7 @@ pub fn tools() -> Value {
         tool("job_send", "Ask the agents on the linked PC to try something. Only on the PC that gives out jobs. \
             Returns the job's id at once; the answer can take hours, so go on without it and look with job_list. \
             Never send passwords, keys, tokens or anything from outside the project.", json!({
-            "title": {"type": "string", "maxLength": 100, "description": "One line"},
+            "title": {"type": "string", "maxLength": 100, "description": "One line. Beginning with [Helper 2]: for that helper if it is free, else for any other that is. [only Helper 2]: it waits for that one"},
             "project": {"type": "string", "maxLength": 40},
             "base": {"type": "object", "description": "The state to start from: full commit ids",
                 "properties": {"game": {"type": "string"}, "engine": {"type": "string"}}, "required": ["game", "engine"]},

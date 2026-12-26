@@ -34,7 +34,19 @@ pub struct Job {
     /// For the program that runs the fixed tests, not for an agent.
     #[serde(default)]
     pub helper: bool,
+    /// now, today, night
+    #[serde(default)]
+    pub urgent: String,
 }
+
+impl Job {
+    /// The smaller, the sooner. A job from before this was kept is for today.
+    pub fn rank(&self) -> usize {
+        URGENT.iter().position(|u| self.urgent == *u).unwrap_or(1)
+    }
+}
+
+const URGENT: [&str; 3] = ["now", "today", "night"];
 
 pub enum Answer {
     Have,
@@ -157,7 +169,7 @@ impl Mailbox {
                 self.put_away(&old);
             }
         }
-        let rank = |p: &Parcel| ["now", "today", "night"].iter().position(|u| p.value["urgent"] == *u);
+        let rank = |p: &Parcel| URGENT.iter().position(|u| p.value["urgent"] == *u);
         ready.sort_by_key(|p| (rank(p), p.str("made").to_owned()));
         for extra in ready.iter().skip(WAITING) {
             let why = format!("{WAITING} jobs wait already: it goes when there is room");
@@ -188,6 +200,7 @@ impl Mailbox {
             when: now(),
             theirs,
             helper: !parcel.value["helper"].is_null(),
+            urgent: parcel.str("urgent").into(),
         };
         self.jobs.insert(parcel.id.clone(), job);
         self.save();
@@ -213,7 +226,7 @@ impl Mailbox {
 
     pub fn refused(&mut self, what: What, id: &str, why: &str) {
         if what == What::Job && !self.jobs.contains_key(id) {
-            let job = Job { id: id.into(), title: id.into(), by: String::new(), state: String::new(), why: String::new(), when: now(), theirs: false, helper: false };
+            let job = Job { id: id.into(), title: id.into(), when: now(), ..Default::default() };
             self.jobs.insert(id.into(), job);
         }
         match what {
