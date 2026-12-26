@@ -305,7 +305,9 @@ impl Together {
             let field = ui.add_enabled(can, edit);
             let edge = if field.has_focus() { mine(palette) } else { mix(palette.bg, palette.fg, 0.25) };
             ui.painter().rect_stroke(field.rect, 6.0, Stroke::new(1.0, edge), StrokeKind::Inside);
-            if field.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) && !self.said.trim().is_empty() {
+            // Not `has_focus()`, which is also false while the window isn't the active one.
+            let writing = ui.memory(|m| m.has_focus(field.id));
+            if writing && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) && !self.said.trim().is_empty() {
                 self.link.say(self.said.trim());
                 self.said.clear();
             }
