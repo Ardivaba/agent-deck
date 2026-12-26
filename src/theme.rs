@@ -255,6 +255,9 @@ pub struct PaneSpec {
     /// The agent's conversation, continued when the pane is reopened.
     #[serde(default)]
     pub session: Option<String>,
+    /// The other PC never hears of this pane, not even that there is one.
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -275,6 +278,8 @@ pub struct Config {
     pub sidebar: bool,
     /// The conversation with the taskmaster is on the screen.
     pub talk: bool,
+    /// The other PC may look at the panes of this one. Only the user turns it on, and it ends with the pairing.
+    pub show_terminals: bool,
     /// Command lines used to start each kind of pane. Add your own flags here.
     pub claude_command: String,
     pub codex_command: String,
@@ -297,6 +302,7 @@ impl Default for Config {
             gap: 6.0,
             sidebar: true,
             talk: false,
+            show_terminals: false,
             claude_command: "claude".into(),
             codex_command: "codex".into(),
             shell_command: if cfg!(windows) {

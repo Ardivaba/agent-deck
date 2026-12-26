@@ -1,6 +1,7 @@
 //! One pane's program: its PTY, terminal state and activity status.
 
 use crate::control::{HARMLESS_TOOLS, Server};
+use crate::mirror::{self, Screen};
 use crate::resume::{Start, is_session_id};
 use crate::theme::{Config, Kind, PaneSpec, Palette};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -10,11 +11,11 @@ use alacritty_terminal::index::Line;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::Rgb;
+use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use eframe::egui;
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,8 @@ pub struct Listener {
     ctx: egui::Context,
     pty: Arc<OnceLock<EventLoopSender>>,
     shared: Arc<Mutex<Shared>>,
+    /// Somebody else's pane: it answers nothing, whatever stands in it.
+    silent: bool,
 }
 
 impl Listener {
@@ -47,6 +50,9 @@ impl Listener {
 impl EventListener for Listener {
     // Runs on the PTY thread. Queries are answered here so programs never wait for a frame.
     fn send_event(&self, event: Event) {
+        if self.silent {
+            return;
+        }
         match event {
             Event::PtyWrite(text) => self.reply(text),
             Event::ColorRequest(index, format) => {
@@ -104,7 +110,10 @@ impl Status {
 
 pub struct Session {
     pub term: Arc<FairMutex<Term<Listener>>>,
-    pty: EventLoopSender,
+    /// None: a pane on another PC, which is only looked at.
+    pty: Option<EventLoopSender>,
+    /// Reads what comes from there.
+    incoming: Processor,
     shared: Arc<Mutex<Shared>>,
     generation: u64,
     pub title: String,
@@ -144,6 +153,7 @@ impl Session {
             ctx,
             pty: Arc::default(),
             shared: shared.clone(),
+            silent: false,
         };
         let options = pty_options(spec, config, start, server).map_err(|e| e.to_string())?;
         let pty = tty::new(&options, size, spec.id)
@@ -156,10 +166,15 @@ impl Session {
         let sender = event_loop.channel();
         let _ = listener.pty.set(sender.clone());
         event_loop.spawn();
+        Ok(Self::with(term, Some(sender), shared, generation))
+    }
+
+    fn with(term: Arc<FairMutex<Term<Listener>>>, pty: Option<EventLoopSender>, shared: Arc<Mutex<Shared>>, generation: u64) -> Self {
         let now = Instant::now();
-        Ok(Self {
+        Self {
             term,
-            pty: sender,
+            pty,
+            incoming: Processor::new(),
             shared,
             generation,
             title: String::new(),
@@ -170,11 +185,41 @@ impl Session {
             last_output: now - QUIET,
             pending_size: None,
             view: Default::default(),
-        })
+        }
+    }
+
+    /// A pane on another PC: a terminal with no program behind it, which is only looked at.
+    pub fn mirror(palette: Palette, ctx: egui::Context) -> Self {
+        let size = WindowSize { num_lines: 30, num_cols: 100, cell_width: 8, cell_height: 16 };
+        let shared = Arc::new(Mutex::new(Shared { palette, size }));
+        let listener =
+            Listener { pane: 0, generation: 0, events: channel().0, ctx, pty: Arc::default(), shared: shared.clone(), silent: true };
+        let dims = Size { cols: size.num_cols.into(), rows: size.num_lines.into() };
+        let term = Term::new(TermConfig { scrolling_history: 0, ..Default::default() }, &dims, listener);
+        Self::with(Arc::new(FairMutex::new(term)), None, shared, 0)
+    }
+
+    pub fn is_mirror(&self) -> bool {
+        self.pty.is_none()
+    }
+
+    /// What has changed over there. The size is that of the other window; ours shows it smaller if need be.
+    pub fn show(&mut self, screen: &Screen) {
+        if !self.is_mirror() {
+            return;
+        }
+        let (cols, rows) = (usize::from(screen.cols).clamp(2, 1000), usize::from(screen.rows).clamp(1, 1000));
+        let mut term = self.term.lock();
+        if (term.columns(), term.screen_lines()) != (cols, rows) {
+            term.resize(Size { cols, rows });
+        }
+        self.incoming.advance(&mut *term, mirror::harmless(&screen.text).as_bytes());
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
-        let _ = self.pty.send(Msg::Input(Cow::Owned(bytes.into())));
+        if let Some(pty) = &self.pty {
+            let _ = pty.send(Msg::Input(Cow::Owned(bytes.into())));
+        }
     }
 
     /// Send something the user typed: jumps to the bottom and doesn't count as agent activity.
@@ -204,6 +249,9 @@ impl Session {
 
     /// Request a grid size; applied once it has stopped changing.
     pub fn resize(&mut self, cols: usize, rows: usize, cell: egui::Vec2, ctx: &egui::Context) {
+        if self.is_mirror() {
+            return;
+        }
         let new = WindowSize {
             num_cols: cols.clamp(2, 1000) as u16,
             num_lines: rows.clamp(1, 1000) as u16,
@@ -236,7 +284,9 @@ impl Session {
         self.shared.lock().unwrap().size = new;
         self.burst_start = Instant::now();
         resize_term(&mut self.term.lock(), new.num_cols.into(), new.num_lines.into());
-        let _ = self.pty.send(Msg::Resize(new));
+        if let Some(pty) = &self.pty {
+            let _ = pty.send(Msg::Resize(new));
+        }
     }
 
     /// Handle an event from the PTY thread. Clipboard writes are returned to the caller.
@@ -338,7 +388,9 @@ fn resize_term<T: EventListener>(term: &mut Term<T>, cols: usize, rows: usize) {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.pty.send(Msg::Shutdown);
+        if let Some(pty) = &self.pty {
+            let _ = pty.send(Msg::Shutdown);
+        }
     }
 }
 
@@ -481,6 +533,7 @@ mod tests {
             font_family: None,
             font_size: None,
             session: None,
+            private: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         (Session::spawn(&spec, &config, &Start::Fresh, None, tx, egui::Context::default(), 3).unwrap(), rx)
