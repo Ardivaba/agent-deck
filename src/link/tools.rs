@@ -209,8 +209,9 @@ pub fn call(mail: Option<&mut Mailbox>, can: &Value, tool: &str, args: &Value, b
                 return Err("state: one of passed, failed, unclear, declined".into());
             }
             let said = args.get("answers").and_then(Value::as_array).map_or(0, Vec::len);
-            if state != "declined" && mail.asked(id).is_some_and(|n| n != said) {
-                return Err(format!("answers: {said}, but right_if has {} sentences; one for each", mail.asked(id).unwrap_or(0)));
+            let asked = mail.asked(id).ok_or("the job's folder is gone, so nobody knows what it asked")?;
+            if state != "declined" && asked != said {
+                return Err(format!("answers: {said}, but right_if has {asked} sentences; one for each"));
             }
             let mut result = head(What::Result, id, mail, by);
             fill(&mut result, &args, &["state", "answers", "tried", "not_tried", "numbers", "machine"])?;

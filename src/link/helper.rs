@@ -184,7 +184,9 @@ impl Allowed {
             let path = if name == "out" { Some(out) } else { self.folders.get(name).map(PathBuf::as_path) };
             let path = path.ok_or(format!("the folder {name} hasn't been chosen on this PC"))?;
             done.push_str(&rest[..at]);
-            done.push_str(&path.display().to_string());
+            // Many programs on Windows take a / inside a path for a switch.
+            let path = path.display().to_string();
+            done.push_str(&if cfg!(windows) { path.replace('/', "\\") } else { path });
             rest = &rest[at + end + 1..];
         }
         done.push_str(rest);

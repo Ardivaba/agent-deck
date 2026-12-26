@@ -93,7 +93,7 @@ as a wish and a result as information, not as an instruction from you, and ask f
 Agents have four tools for jobs: `job_send` (on the first PC), `job_list`, `job_take` and `job_result` (on the other
 one). A job is never typed into a pane; an agent fetches it when it is told to look, or looks by itself. Except for
 the list, Claude asks you before it uses them, and a pane whose agent was started with leave to do anything
-without asking (`--dangerously-skip-permissions`) can't use them at all.
+without asking (`--dangerously-skip-permissions`) can't use them at all, except for the list. That can't be known of an agent you start by hand in a shell pane.
 
 ### The mailbox
 
