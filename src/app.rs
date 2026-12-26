@@ -1746,7 +1746,7 @@ impl eframe::App for App {
         self.share(ctx);
         self.restart(ctx);
         let window_focused = ctx.input(|i| i.focused);
-        let mut alert = false;
+        let mut alert = self.together.new_question();
         for (id, pane) in &mut self.panes {
             if let Ok(s) = &mut pane.session {
                 alert |= s.tick(window_focused && self.focused == Some(*id), ctx);
