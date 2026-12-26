@@ -79,6 +79,7 @@ What goes over the link:
   typed in either window is added to `said.json`. It is never typed into a pane.
 - **Jobs and results.** A job says what somebody would like to have tried, a result says how it went. Both are
   folders in the mailbox (see below). They go one way each: the first PC gives out jobs, the other one answers.
+- **Screens,** if you show them: see "Seeing each other's terminals".
 
 What can't go over it: keys and clicks, commands, settings, programs. There is no message for any of these, see
 `Message` in `src/link/wire.rs`. A job or a result that breaks a rule is refused, and the sender is told why.
