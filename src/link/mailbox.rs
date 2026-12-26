@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const WAITING: usize = 50;
+pub const WAITING: usize = 50;
 const KEPT: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,8 +181,17 @@ impl Mailbox {
         self.save();
     }
 
+    /// Does this still lie in `out`? In the meantime an answer may have taken the place of a "taken".
+    fn lies_there(&self, parcel: &Parcel) -> bool {
+        let path = self.root.join("out").join(&parcel.id).join(parcel.what.file());
+        fs::read_to_string(path).is_ok_and(|t| t == parcel.json)
+    }
+
     /// The other side has it.
     pub fn delivered(&mut self, parcel: &Parcel) {
+        if !self.lies_there(parcel) {
+            return;
+        }
         match parcel.what {
             What::Job => self.note(&parcel.id, "delivered", ""),
             What::Result => self.note(&parcel.id, parcel.str("state"), ""),
@@ -198,10 +207,7 @@ impl Mailbox {
         match what {
             What::Job => self.note(id, "refused", why),
             // The job is still to be answered.
-            What::Result => {
-                let state = self.jobs.get(id).map(|j| j.state.clone()).unwrap_or_default();
-                self.note(id, &state, &format!("the result wasn't taken: {why}"));
-            }
+            What::Result => self.note(id, "taken", &format!("the result wasn't accepted: {why}")),
         }
         self.put_away(id);
     }
@@ -241,9 +247,10 @@ impl Mailbox {
     }
 
     /// How many sentences a job wants answered.
-    fn asked(&self, id: &str) -> Option<usize> {
-        let read = |dir: &str| fs::read_to_string(self.root.join(dir).join(id).join("job.json")).ok();
-        let job: Value = serde_json::from_str(&read("sent").or_else(|| read("out"))?).ok()?;
+    pub fn asked(&self, id: &str) -> Option<usize> {
+        let read = |dir: &&str| fs::read_to_string(self.root.join(dir).join(id).join("job.json")).ok();
+        let places: &[&str] = if self.gives { &["sent", "out"] } else { &["in"] };
+        let job: Value = serde_json::from_str(&places.iter().find_map(read)?).ok()?;
         job["right_if"].as_array().map(Vec::len)
     }
 
@@ -261,6 +268,32 @@ impl Mailbox {
                 self.put_away(&parcel.id);
             }
         }
+    }
+
+    pub fn me(&self) -> &str {
+        &self.me
+    }
+
+    pub fn other(&self) -> &str {
+        &self.other
+    }
+
+    pub fn gives(&self) -> bool {
+        self.gives
+    }
+
+    pub fn job(&self, id: &str) -> Option<&Job> {
+        self.jobs.get(id)
+    }
+
+    /// Jobs that still have to go out.
+    pub fn waiting(&self) -> usize {
+        self.jobs.values().filter(|j| !j.theirs && j.state == "waiting").count()
+    }
+
+    /// An agent here has answered; the answer lies in `out`.
+    pub fn answered(&mut self, id: &str, state: &str) {
+        self.note(id, state, "");
     }
 
     pub fn root(&self) -> &Path {

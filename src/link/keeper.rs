@@ -5,13 +5,14 @@ use super::parcel::{Arriving, Parcel, hex, is_name};
 use super::settings::{Paired, Settings, write_whole};
 use super::talk;
 use super::wire::{self, CHUNK, Frame, Message, Purpose, Reader, Screen, Spoken, What, Wire};
-use super::{Shared, State};
+use super::{Shared, State, tools};
+use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,7 @@ pub enum Event {
     Panes,
     Watch,
     Screen(Screen, u32),
+    Tool { by: String, tool: String, args: Value, reply: SyncSender<Result<Value, String>> },
     Quit,
     /// From the threads that knock and answer.
     WrongTry,
@@ -550,9 +552,15 @@ impl Keeper {
 
     fn handle(&mut self, event: Event) {
         if self.lock.is_none() {
-            // Not this window's business; a screen's bytes still have to be counted off.
-            if let Event::Screen(s, _) = event {
-                self.shared.waiting.fetch_sub(s.text.len(), Ordering::Relaxed);
+            // Not this window's business; but a screen's bytes have to be counted off, and agents want an answer.
+            match event {
+                Event::Screen(s, _) => {
+                    self.shared.waiting.fetch_sub(s.text.len(), Ordering::Relaxed);
+                }
+                Event::Tool { reply, .. } => {
+                    let _ = reply.send(Err(OTHER_WINDOW.into()));
+                }
+                _ => {}
             }
             return;
         }
@@ -640,6 +648,10 @@ impl Keeper {
                 if wanted && screen.text.len() <= wire::MAX_MESSAGE / 2 {
                     self.send(&Message::Screen(screen));
                 }
+            }
+            Event::Tool { by, tool, args, reply } => {
+                let _ = reply.send(tools::call(self.mail.as_mut(), &tool, &args, &by));
+                self.next_look = Instant::now();
             }
             Event::WrongTry => {
                 let mut gate = lock(&self.gate);
@@ -908,7 +920,11 @@ impl Keeper {
             }
             Message::Panes { mut panes } => {
                 panes.truncate(200);
-                self.shared.board().theirs = panes;
+                let mut board = self.shared.board();
+                // Hidden over there: what is still on its way from it isn't shown any more.
+                board.screens.retain(|s| panes.iter().any(|p| p.id == s.pane));
+                board.theirs = panes;
+                drop(board);
                 self.shared.ctx.request_repaint();
             }
             Message::Watch { panes } => {
@@ -935,7 +951,7 @@ impl Keeper {
     fn screen(&mut self, screen: Screen) {
         let mut board = self.shared.board();
         let sane = (2..=1000).contains(&screen.cols) && (1..=1000).contains(&screen.rows);
-        if !sane || !board.watch.contains(&screen.pane) {
+        if !sane || !board.watch.contains(&screen.pane) || !board.theirs.iter().any(|p| p.id == screen.pane) {
             return;
         }
         let full = board.screens.iter().map(|s| s.text.len()).sum::<usize>() > SCREENS;

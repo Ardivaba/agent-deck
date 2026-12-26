@@ -11,6 +11,7 @@ pub mod mailbox;
 pub mod parcel;
 pub mod settings;
 mod talk;
+pub mod tools;
 #[cfg(test)]
 mod tests;
 pub mod wire;
@@ -19,11 +20,12 @@ pub use mailbox::Job;
 pub use wire::{Card, Screen, Spoken};
 
 use eframe::egui;
+use serde_json::Value;
 use keeper::{Event, Keeper, Place};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Sender, SyncSender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -188,6 +190,11 @@ impl Link {
 
     pub fn jobs(&self) -> Vec<Job> {
         self.shared.board().jobs.clone()
+    }
+
+    /// Run one of the agents' tools (`tools::NAMES`) for the pane called `by`, and send what came of it.
+    pub fn tool(&self, by: &str, tool: &str, args: Value, reply: SyncSender<Result<Value, String>>) {
+        self.order(Event::Tool { by: by.into(), tool: tool.into(), args, reply });
     }
 
     /// The panes the other PC may see. What isn't in this list isn't known there, not even by name.

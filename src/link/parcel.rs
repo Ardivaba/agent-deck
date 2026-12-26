@@ -97,6 +97,12 @@ fn check_path(path: &str) -> Check {
     }
 }
 
+/// May this file be in a parcel?
+pub fn check_file(path: &str, size: u64) -> Check {
+    check_path(path)?;
+    if size > MAX_FILE { Err(format!("{path}: larger than {} MB", MAX_FILE >> 20)) } else { Ok(()) }
+}
+
 fn items(v: &Value) -> Check<Vec<Item>> {
     let list = v["files"].as_array().ok_or("files: a list is needed, it may be empty")?;
     if list.len() > MAX_FILES {
@@ -106,15 +112,12 @@ fn items(v: &Value) -> Check<Vec<Item>> {
     let mut items = Vec::new();
     for f in list {
         let path = f["path"].as_str().ok_or("files: a path is missing")?;
-        check_path(path)?;
         let size = f["size"].as_u64().ok_or(format!("{path}: the size is missing"))?;
         let sha256 = f["sha256"].as_str().unwrap_or("").to_ascii_lowercase();
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("{path}: the SHA-256 is missing"));
         }
-        if size > MAX_FILE {
-            return Err(format!("{path}: larger than {} MB", MAX_FILE >> 20));
-        }
+        check_file(path, size)?;
         all += size;
         let lower = path.to_ascii_lowercase();
         folders.extend(lower.match_indices('/').map(|(i, _)| lower[..i].to_owned()));

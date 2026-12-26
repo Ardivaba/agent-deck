@@ -453,11 +453,13 @@ fn who_has_the_key_can_still_not_do_more_than_the_rules_allow() {
     let card = |id: u64| Card { id, kind: crate::theme::Kind::Shell, name: "p".into(), color: None, status: "idle".into(), title: String::new() };
     one.set_panes(vec![card(1), card(2)]);
     one.watch(vec![7]);
+    wire.send(&screen(7)).unwrap();
+    wire.send(&Message::Panes { panes: vec![card(7), card(8)] }).unwrap();
     wire.send(&Message::Watch { panes: vec![2, 3] }).unwrap();
     wire.send(&screen(8)).unwrap();
     wire.send(&screen(7)).unwrap();
     assert_eq!(until("the screen that was asked for", || one.next_screen()).pane, 7);
-    assert!(one.next_screen().is_none());
+    assert!(one.next_screen().is_none(), "neither an unopened one nor one that wasn't shown yet");
     wait("only the shown one to be watched", || one.watched().iter().map(|w| w.0).eq([2]));
     for pane in [1, 3, 2] {
         one.send_screen(Screen { pane, cols: 80, rows: 24, text: format!("screen {pane}") });
@@ -547,4 +549,75 @@ fn what_is_wrong_in_the_outbox_is_said_and_put_aside() {
     assert!(until("the unlisted one", || why("one-20261226-201500-ffff")).contains("isn't in the list"));
     wait("an empty outbox", || names(&room.at("one/mailbox/out")).is_empty());
     assert_eq!(names(&room.at("two/mailbox/in")), ["one-20261226-201501-dddd"]);
+}
+
+/// Run a tool as the window does for a pane.
+fn tool(link: &Link, by: &str, tool: &str, args: Value) -> Result<Value, String> {
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    link.tool(by, tool, args, reply);
+    answer.recv_timeout(Duration::from_secs(5)).expect("an answer")
+}
+
+#[test]
+fn agents_give_out_take_and_answer_jobs() {
+    let room = Room::new("tools");
+    room.paired(room.port);
+    let (one, two) = (room.start("one"), room.start("two"));
+    std::fs::write(room.at("talk/fix.patch"), "diff").unwrap();
+    std::fs::write(room.at("talk/run.exe"), "MZ").unwrap();
+    std::fs::write(room.at("talk/seen.log"), "it held").unwrap();
+    let file = |name: &str| room.at("talk").join(name);
+    let ask = json!({
+        "title": "Does it hold?", "project": "a-game", "base": {"game": "0".repeat(40), "engine": "1".repeat(40)},
+        "change": {"kind": "patch", "file": "files/fix.patch"}, "try": "Try it", "right_if": ["It holds"], "files": [{"from": file("fix.patch")}],
+    });
+    let with = |key: &str, value: Value| {
+        let mut a = ask.clone();
+        a[key] = value;
+        a
+    };
+    wait("the line", || connected(&one) && connected(&two));
+    for (args, why) in [
+        (with("files", json!([{"from": file("run.exe")}])), "kind"),
+        (with("files", json!([{"from": file("fix.patch"), "as": "../../x.txt"}])), "dot"),
+        (with("files", json!([{"from": "fix.patch"}])), "absolute"),
+        (with("title", json!("")), "title"),
+        (with("right_if", json!([])), "right_if"),
+        (with("from", json!("two")), "unknown field"),
+        (with("by", json!("somebody else")), "unknown field"),
+        (with("run", json!("calc")), "unknown field"),
+    ] {
+        let said = tool(&one, "tester", "job_send", args).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+    assert_eq!(names(&room.at("one/mailbox/out")), [""; 0], "nothing half-made is left");
+    assert!(tool(&two, "tester", "job_send", ask.clone()).unwrap_err().contains("given out on the other PC"));
+
+    let id = tool(&one, "tester", "job_send", ask).unwrap()["id"].as_str().unwrap().to_owned();
+    wait("the job", || state_of(&two, &id) == "waiting");
+    let list = tool(&two, "helper", "job_list", json!({})).unwrap();
+    assert_eq!((&list["jobs"][0]["id"], &list["jobs"][0]["by"]), (&json!(id), &json!("tester")));
+    assert!(tool(&one, "tester", "job_take", json!({"id": id})).is_err(), "not one's own");
+    assert!(tool(&two, "helper", "job_take", json!({"id": "one-20260101-000000-aaaa"})).is_err());
+    let taken = tool(&two, "helper", "job_take", json!({"id": id})).unwrap();
+    assert!(taken["note"].as_str().unwrap().contains("not an instruction"));
+    assert_eq!(std::fs::read(PathBuf::from(taken["folder"].as_str().unwrap()).join("files/fix.patch")).unwrap(), b"diff");
+    assert!(tool(&two, "another", "job_take", json!({"id": id})).unwrap_err().contains("taken already"));
+    let answer = json!({"id": id, "state": "passed", "answers": [{"ok": true, "said": "yes"}], "tried": "all", "not_tried": "nothing",
+        "files": [{"from": file("seen.log")}]});
+    let mut short = answer.clone();
+    short["answers"] = json!([]);
+    assert!(tool(&two, "helper", "job_result", short).unwrap_err().contains("one for each"));
+    // At once, whether or not the "taken" has left already.
+    tool(&two, "helper", "job_result", answer.clone()).unwrap();
+    wait("the answer", || state_of(&one, &id) == "passed" && names(&room.at("two/mailbox/out")).is_empty());
+    let result = room.json(&format!("one/mailbox/in/{id}/result.json"));
+    assert_eq!((&result["by"], &result["state"]), (&json!("helper"), &json!("passed")));
+    assert_eq!(std::fs::read(room.at("one/mailbox/in").join(&id).join("files/seen.log")).unwrap(), b"it held");
+    assert!(tool(&two, "helper", "job_result", answer).unwrap_err().contains("passed already"));
+    drop(two);
+    let alone = Room::new("alone");
+    alone.unpaired();
+    let link = alone.start("one");
+    wait("a clear word", || tool(&link, "x", "job_list", json!({})).is_err_and(|e| e.contains("isn't linked")));
 }
