@@ -606,7 +606,9 @@ impl Keeper {
         let Some(plan) = self.restart.take() else { return };
         let mut o = Outcome::new(state, words(&plan));
         o.tried = format!("{}\n{}", plan.tried, o.said);
-        self.log.add(&o.said);
+        if state != "failed" {
+            self.log.add(&o.said);
+        }
         self.helped_without(&plan.id, &o);
         if state == "failed" {
             self.say_trouble(o.said);

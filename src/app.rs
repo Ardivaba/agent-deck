@@ -1655,6 +1655,10 @@ impl App {
 
     /// A restart for an update: close when nobody works here, and open everything again afterwards.
     fn restart(&mut self, ctx: &egui::Context) {
+        // Watched all the time: whoever typed just before the update came is at work, too.
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.calm_since = Instant::now();
+        }
         match self.reopen {
             None => {}
             Some(None) => {
@@ -1676,9 +1680,6 @@ impl App {
         }
         if self.together.link().restart().is_none() {
             return;
-        }
-        if ctx.input(|i| !i.events.is_empty()) {
-            self.calm_since = Instant::now();
         }
         ctx.request_repaint_after(Duration::from_secs(1));
         if self.next_restart_look > Instant::now() {
