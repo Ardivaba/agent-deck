@@ -715,6 +715,7 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
         test("Bad", &["cmd", "/c", "exit", "3"], 9),
         test("Endless", &["cmd", "/c", "ping", "-n", "60", "127.0.0.1"], 2),
         test("Long", &["cmd", "/c", "ping", "-n", "60", "127.0.0.1"], 50),
+        test("Set", &["MY_WORD=from {game}", "cmd", "/c", "echo", "%MY_WORD%", "a=b"], 9),
         test("Says more", &["cmd", "/c", "copy", "own.json", "{out}\\answers.json"], 9),
         test("Elsewhere", &["{other}\\x.exe"], 9),
         test("Local", &["evil.exe"], 9),
@@ -732,7 +733,7 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     wait("the line", || connected(&one) && connected(&two));
     assert!(!one.helper().here);
     two.add_folder(game.clone());
-    wait("what the folder proposes", || two.helper().offered.len() == 8);
+    wait("what the folder proposes", || two.helper().offered.len() == 9);
     assert!(two.helper().tests.is_empty() && !two.helper().offered.iter().any(|t| t.name.starts_with("T")));
     // Nothing is allowed yet, so nobody can wish for it.
     wait("what the helper can", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["folders"] == json!(["game"]));
@@ -748,8 +749,8 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     for t in two.helper().offered {
         two.allow_test(&t);
     }
-    wait("the list", || two.helper().tests.len() == 8 && two.helper().offered.is_empty());
-    wait("the other side to know", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["tests"].as_array().unwrap().len() == 8);
+    wait("the list", || two.helper().tests.len() == 9 && two.helper().offered.is_empty());
+    wait("the other side to know", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["tests"].as_array().unwrap().len() == 9);
 
     // It waits for a click, and agents can't take it.
     let id = wish(&one, json!({"test": "Good"})).unwrap();
@@ -787,6 +788,10 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     }
     let r = result_of(&room, &one, &wish(&one, json!({"test": "Says more"})).unwrap());
     assert_eq!((&r["numbers"]["seconds"], &r["answers"][1]["said"]), (&json!(62), &json!("second")));
+    let id = wish(&one, json!({"test": "Set"})).unwrap();
+    assert_eq!(result_of(&room, &one, &id)["state"], "passed");
+    let printed = std::fs::read_to_string(room.at(&format!("one/mailbox/in/{id}/files/printed.txt"))).unwrap();
+    assert!(printed.starts_with("from ") && printed.contains("\\game a=b"), "{printed}");
     let id = wish(&one, json!({"test": "Long"})).unwrap();
     let second = wish(&one, json!({"test": "Good"})).unwrap();
     wait("it to run", || two.helper().running.is_some_and(|r| r.what == "Long" && r.id == id));
@@ -819,7 +824,7 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     wait("the settings", || two.helper().tests_by_itself);
     two.forget();
     wait("the switch", || !room.settings("two").helper.tests_by_itself);
-    assert_eq!(room.settings("two").helper.tests.len(), 8);
+    assert_eq!(room.settings("two").helper.tests.len(), 9);
 }
 
 #[test]

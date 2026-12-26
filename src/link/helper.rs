@@ -29,7 +29,8 @@ pub struct Test {
     /// The chosen folder that proposed it, where it runs.
     #[serde(default)]
     pub folder: String,
-    /// Program and arguments. `{name}` stands for a chosen folder, `{out}` for a folder whose files go back.
+    /// Program and arguments, and in front of them `NAME=value` for its environment. `{name}` stands for a chosen
+    /// folder, `{out}` for a folder whose files go back.
     pub run: Vec<String>,
     pub minutes: u32,
 }
@@ -215,7 +216,9 @@ impl Allowed {
     fn test(&self, test: &Test, out: &Path, stop: &Arc<AtomicBool>) -> Result<Outcome, String> {
         let here = self.folders.get(&test.folder).ok_or(format!("the folder {} hasn't been chosen on this PC", test.folder))?;
         let line: Vec<String> = test.run.iter().map(|a| self.fill(a, out)).collect::<Result<_, _>>()?;
-        let program = find_program(&line[0], here)?;
+        let names = line.iter().take_while(|a| variable(a).is_some()).count();
+        let (names, line) = line.split_at(names);
+        let program = find_program(line.first().ok_or("it names no program")?, here)?;
         fs::create_dir_all(out).map_err(|e| e.to_string())?;
         let busy = || others_running(&program, &[]);
         if busy() {
@@ -224,7 +227,7 @@ impl Allowed {
         let printed = out.join("printed.txt");
         let file = File::create(&printed).map_err(|e| e.to_string())?;
         let mut command = Command::new(&program);
-        command.args(&line[1..]).current_dir(here).env("AGENT_DECK_OUT", out);
+        command.args(&line[1..]).current_dir(here).env("AGENT_DECK_OUT", out).envs(names.iter().filter_map(|n| variable(n)));
         command.stdin(Stdio::null()).stderr(file.try_clone().map_err(|e| e.to_string())?).stdout(file);
         let mut group = Group::start(command).map_err(|e| format!("{}: {e}", program.display()))?;
         let begun = Instant::now();
@@ -284,6 +287,12 @@ impl Allowed {
         o.restart = names.iter().any(own) && crate::detach::is_behind();
         o
     }
+}
+
+/// `NAME=value`
+fn variable(text: &str) -> Option<(&str, &str)> {
+    let good = |n: &str| n.starts_with(|c: char| c.is_ascii_uppercase()) && n.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    text.split_once('=').filter(|(name, _)| good(name))
 }
 
 fn name_of(program: &Path) -> String {

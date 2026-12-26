@@ -95,6 +95,28 @@ one). A job is never typed into a pane; an agent fetches it when it is told to l
 the list, Claude asks you before it uses them, and a pane whose agent was started with leave to do anything
 without asking (`--dangerously-skip-permissions`) can't use them at all, except for the list. That can't be known of an agent you start by hand in a shell pane.
 
+### The helper
+
+On the PC that takes jobs, a helper can do two things without an agent. What it may do stands on a page of its own
+in the link's window, and only a click there changes it: no job, no agent and no message can.
+
+- **Tests from a fixed list.** Choose a folder; if it has an `agent-deck.json`, the tests it proposes are shown with
+  their whole command. "Allow" puts one on the list, just as it was shown; if the file changes later, the new form
+  waits for another click. A job can only name a test on the list. It runs at low priority, one at a time, ends with
+  its time limit, with "Stop" or with the window, and doesn't start while the same program is in use.
+- **Updates of chosen folders.** `git fetch` and `git merge --ff-only`, for the branch the folder follows. A folder with
+  changes or commits of its own is left alone, and its hooks don't run. If the folder is Agent Deck's own, the window
+  starts again with the new version as soon as nobody has worked in it for 20 seconds, and opens its panes again. A
+  guard, a second process of the old version, goes back to it if the new one isn't up and connected within a minute.
+
+Each job asks for a click, unless you turn on "without asking" for tests or for updates. With both on, whoever can push
+to those branches can change what the tests do and have them run on your PC: turn on both only for people you trust with it.
+
+`agent-deck.json` in a folder: `{"tests": [{"name": "Room 1 for a minute", "run": ["SAVES={out}/saves", "./game.exe", "--room", "1"],
+"minutes": 3}]}`. `NAME=value` in front sets variables, `{name}` is a chosen folder, `{out}` a folder whose files are sent back. The
+number the program ends with decides: 0 is passed. If it writes `answers.json` into `{out}`, with `numbers` and an `answers` list, those go into
+the result. An agent on the other PC asks with `job_send` and `"helper": {"test": "Room 1 for a minute"}` or `{"update": ["agent-deck"]}`.
+
 ### The mailbox
 
 It lies beside the settings: `mailbox/out` for what is to be sent, `mailbox/in` for what has come, `mailbox/sent` for
@@ -121,7 +143,7 @@ closed. `claude_command`, `codex_command` and `shell_command` take extra flags, 
 `"claude --model opus"`.
 
 The link's own settings are in `link.json` beside it: name, port (47417), the paired PC and its key. Only you change
-them; the agents' tools and the other PC can't.
+them; the agents' tools and the other PC can't. `link.log` says when the line stood, when it broke and why.
 
 To try the link with two windows on one PC, set `AGENT_DECK_LINK_LOOPBACK=1` and give each window a settings file
 of its own with `AGENT_DECK_CONFIG`. It then uses 127.0.0.1 and nothing else.
