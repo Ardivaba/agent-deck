@@ -273,6 +273,8 @@ pub struct Config {
     pub border_width: f32,
     pub gap: f32,
     pub sidebar: bool,
+    /// The conversation with the taskmaster is on the screen.
+    pub talk: bool,
     /// Command lines used to start each kind of pane. Add your own flags here.
     pub claude_command: String,
     pub codex_command: String,
@@ -294,6 +296,7 @@ impl Default for Config {
             border_width: 2.0,
             gap: 6.0,
             sidebar: true,
+            talk: false,
             claude_command: "claude".into(),
             codex_command: "codex".into(),
             shell_command: if cfg!(windows) {

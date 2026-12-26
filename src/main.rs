@@ -40,8 +40,15 @@ fn run_window(dir: Option<PathBuf>) -> Result<(), String> {
         Some(d) => Some(std::path::absolute(&d).ok().filter(|d| d.is_dir()).ok_or(format!("{} is not a directory", d.display()))?),
         None => None,
     };
+    #[cfg(debug_assertions)]
+    let hidden = std::env::var_os("AGENT_DECK_PICTURE").is_some();
+    #[cfg(not(debug_assertions))]
+    let hidden = false;
+    // A picture is taken beside the screens, without getting in anybody's way.
+    let builder = egui::ViewportBuilder::default().with_active(!hidden);
+    let builder = if hidden { builder.with_position([-6000.0, 100.0]).with_taskbar(false) } else { builder };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: builder
             .with_title("Agent Deck")
             .with_app_id("agent-deck")
             .with_icon(icon())

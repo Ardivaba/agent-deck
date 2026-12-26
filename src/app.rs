@@ -6,6 +6,7 @@ use crate::ghost::{Ghost, Stop, Target};
 use crate::layout::{Dir, Handle, Node, PRESETS, PaneId, Side, neighbor};
 use crate::resume::{self, Start};
 use crate::session::{Session, SessionEvent, Status};
+use crate::together::Together;
 use crate::theme::{Config, Kind, PANE_COLORS, PaneSpec, Palette, Scheme, Workspace, hex, mix, parse_color};
 use crate::view;
 use eframe::egui::{
@@ -133,6 +134,17 @@ pub struct App {
     appearance_open: bool,
     toast: Option<(String, Instant)>,
     folder_dialog: Option<Receiver<Option<PathBuf>>>,
+    together: Together,
+    #[cfg(debug_assertions)]
+    demo: Option<Demo>,
+}
+
+/// Only in test builds: show something made up, take a picture of the window, and leave.
+#[cfg(debug_assertions)]
+struct Demo {
+    demo: crate::together::Demo,
+    started: Instant,
+    asked: bool,
 }
 
 impl App {
@@ -145,6 +157,16 @@ impl App {
             Err(e) => (None, Some(format!("AI control is off: {e}"))),
         };
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        #[cfg(debug_assertions)]
+        let (demo, together) = match crate::together::Demo::start(&cc.egui_ctx) {
+            Some((demo, together)) => {
+                config.talk = demo.what != "unpaired";
+                (Some(Demo { demo, started: Instant::now(), asked: false }), together)
+            }
+            None => (None, Together::new(crate::link::Link::start(cc.egui_ctx.clone()))),
+        };
+        #[cfg(not(debug_assertions))]
+        let together = Together::new(crate::link::Link::start(cc.egui_ctx.clone()));
         let mut fonts = Fonts::new();
         fonts.faces(config.font_family.as_deref());
         fonts.sync(&cc.egui_ctx);
@@ -173,6 +195,9 @@ impl App {
             appearance_open: false,
             toast: warning.or(server_warning).map(|w| (w, Instant::now())),
             folder_dialog: None,
+            together,
+            #[cfg(debug_assertions)]
+            demo,
         })
     }
 
@@ -812,8 +837,31 @@ impl App {
                 if icon_button(ui, I_MAGIC, "Ask AI to change the window (Ctrl+Shift+P)").clicked() {
                     self.toggle_ask();
                 }
+                ui.add_space(4.0);
+                let palette = self.config.palette(None);
+                self.together.sign(ui, &palette, &mut self.config.talk);
             });
         });
+    }
+
+    /// Only in test builds: a picture of the window, once what is shown has settled.
+    #[cfg(debug_assertions)]
+    fn picture(&mut self, ctx: &egui::Context) {
+        let Some(demo) = &mut self.demo else { return };
+        demo.demo.step(&mut self.together);
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let Some(path) = std::env::var_os("AGENT_DECK_PICTURE") else { return };
+        if demo.started.elapsed() > Duration::from_secs(7) && !demo.asked {
+            demo.asked = true;
+            let ctx2 = ctx.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                let mut ppm = format!("P6 {} {} 255\n", image.width(), image.height()).into_bytes();
+                ppm.extend(image.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]));
+                let _ = std::fs::write(path, ppm);
+                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx2.request_repaint();
+            })));
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui, palette: &Palette, actions: &mut Vec<Action>) {
@@ -1366,12 +1414,23 @@ impl eframe::App for App {
                 .show_separator_line(false)
                 .show(ui, |ui| self.sidebar(ui, &palette, &mut actions));
         }
+        if self.config.talk {
+            let side = Frame::new().fill(chrome).inner_margin(Margin::symmetric(12, 0));
+            let mut open = true;
+            egui::Panel::right("talk").default_size(350.0).size_range(240.0..=700.0).frame(side).show_separator_line(false).show(ui, |ui| {
+                self.together.talk(ui, &palette, &mut open);
+            });
+            self.config.talk = open;
+        }
         egui::CentralPanel::no_frame().frame(Frame::new().fill(chrome).inner_margin(6)).show(ui, |ui| {
             let area = ui.max_rect();
             self.tiles(ui, area, &palette, &mut actions);
         });
         self.ask_window(&ctx, &mut actions);
         self.appearance_window(&ctx);
+        self.together.window(&ctx, &palette);
+        #[cfg(debug_assertions)]
+        self.picture(&ctx);
         self.show_toast(&ctx);
         let mut ghost = std::mem::take(&mut self.ghost);
         ghost.show(&ctx, |target| match target {

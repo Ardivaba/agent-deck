@@ -10,4 +10,5 @@ pub mod link;
 mod resume;
 mod session;
 mod theme;
+mod together;
 mod view;
