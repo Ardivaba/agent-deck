@@ -295,6 +295,9 @@ impl App {
     fn close(&mut self, id: PaneId) {
         let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
         self.panes.remove(&id);
+        if let Some(server) = &self.server {
+            server.forget(id);
+        }
         self.layout = self.layout.take().and_then(|l| l.remove(id));
         if self.maximized == Some(id) {
             self.maximized = None;

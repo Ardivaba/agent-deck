@@ -4,10 +4,12 @@
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const MAX_REQUEST: u64 = 1 << 20;
@@ -18,13 +20,12 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 struct Instance {
     port: u16,
     token: String,
-    pane: Option<u64>,
 }
 
+/// Which pane asks is known by its token; it can't say so itself.
 #[derive(Serialize, Deserialize)]
 struct Request {
     token: String,
-    pane: Option<u64>,
     tool: String,
     #[serde(default)]
     args: Value,
@@ -40,20 +41,30 @@ pub struct Call {
     pub reply: SyncSender<Reply>,
 }
 
+/// Each pane's own token (None: the Ask AI bar).
+type Tokens = Arc<Mutex<HashMap<String, Option<u64>>>>;
+
 pub struct Server {
     pub calls: Receiver<Call>,
     port: u16,
-    token: String,
+    tokens: Tokens,
     dir: PathBuf,
+}
+
+fn new_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn lock(tokens: &Tokens) -> MutexGuard<'_, HashMap<String, Option<u64>>> {
+    tokens.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Server {
     pub fn start(ctx: egui::Context) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
-        let mut bytes = [0u8; 24];
-        getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let dir = std::env::temp_dir().join(format!("agent-deck-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -63,12 +74,13 @@ impl Server {
         }
 
         let (tx, calls) = channel();
-        let expected = token.clone();
+        let tokens = Tokens::default();
+        let known = tokens.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (tx, ctx, expected) = (tx.clone(), ctx.clone(), expected.clone());
+                let (tx, ctx, known) = (tx.clone(), ctx.clone(), known.clone());
                 std::thread::spawn(move || {
-                    let reply = serve(&stream, &expected, &tx, &ctx);
+                    let reply = serve(&stream, &known, &tx, &ctx);
                     let body = match reply {
                         Ok(v) => json!({"ok": v}),
                         Err(e) => json!({"error": e}),
@@ -77,16 +89,28 @@ impl Server {
                 });
             }
         });
-        Ok(Self { calls, port, token, dir })
+        Ok(Self { calls, port, tokens, dir })
     }
 
     /// Write the connection file for a pane (None: the Ask AI bar) and return its path.
     pub fn instance_file(&self, pane: Option<u64>) -> std::io::Result<PathBuf> {
         let name = pane.map_or("ask".into(), |p| p.to_string());
         let path = self.dir.join(format!("{name}.json"));
-        let instance = Instance { port: self.port, token: self.token.clone(), pane };
+        let mut tokens = lock(&self.tokens);
+        let token = match tokens.iter().find(|(_, p)| **p == pane) {
+            Some((token, _)) => token.clone(),
+            None => new_token()?,
+        };
+        tokens.insert(token.clone(), pane);
+        drop(tokens);
+        let instance = Instance { port: self.port, token };
         std::fs::write(&path, serde_json::to_string(&instance)?)?;
         Ok(path)
+    }
+
+    /// A closed pane's token is worth nothing any more.
+    pub fn forget(&self, pane: u64) {
+        lock(&self.tokens).retain(|_, p| *p != Some(pane));
     }
 
     /// Write an `--mcp-config` file for Claude Code that points at this window.
@@ -124,19 +148,15 @@ impl Drop for Server {
     }
 }
 
-fn serve(stream: &TcpStream, token: &str, tx: &Sender<Call>, ctx: &egui::Context) -> Reply {
+fn serve(stream: &TcpStream, tokens: &Tokens, tx: &Sender<Call>, ctx: &egui::Context) -> Reply {
     let err = |e: std::io::Error| e.to_string();
     stream.set_read_timeout(Some(TIMEOUT)).map_err(err)?;
     let mut line = String::new();
     BufReader::new(stream.take(MAX_REQUEST)).read_line(&mut line).map_err(err)?;
     let request: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-    let same = request.token.len() == token.len()
-        && request.token.bytes().zip(token.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
-    if !same {
-        return Err("bad token".into());
-    }
+    let pane = lock(tokens).get(&request.token).copied().ok_or("bad token")?;
     let (reply, answer) = sync_channel(1);
-    let call = Call { pane: request.pane, tool: request.tool, args: request.args, reply };
+    let call = Call { pane, tool: request.tool, args: request.args, reply };
     tx.send(call).map_err(|_| "agent-deck is shutting down")?;
     ctx.request_repaint();
     answer.recv_timeout(TIMEOUT).map_err(|_| "agent-deck did not answer in time")?
@@ -148,7 +168,6 @@ fn call(instance: &Instance, tool: &str, args: Value) -> Reply {
     stream.set_read_timeout(Some(TIMEOUT * 2)).map_err(gone)?;
     let request = Request {
         token: instance.token.clone(),
-        pane: instance.pane,
         tool: tool.into(),
         args,
     };
@@ -363,7 +382,7 @@ mod tests {
     #[test]
     fn socket_requires_the_token() {
         let server = Server::start(egui::Context::default()).unwrap();
-        let bad = Instance { port: server.port, token: "x".into(), pane: None };
+        let bad = Instance { port: server.port, token: "x".into() };
         assert_eq!(call(&bad, "get_state", json!({})), Err("bad token".into()));
 
         let path = server.instance_file(Some(7)).unwrap();
@@ -373,5 +392,18 @@ mod tests {
         assert_eq!((c.pane, c.tool.as_str()), (Some(7), "echo"));
         c.reply.send(Ok(c.args["n"].clone())).unwrap();
         assert_eq!(client.join().unwrap(), Ok(json!(5)));
+
+        // Asked for again it is the same, another pane has another, and a closed pane has none.
+        let again = load_instance(Some(&server.instance_file(Some(7)).unwrap())).unwrap();
+        let other = load_instance(Some(&server.instance_file(Some(8)).unwrap())).unwrap();
+        let ask = load_instance(Some(&server.instance_file(None).unwrap())).unwrap();
+        assert!(again.token != other.token && other.token != ask.token);
+        let client = std::thread::spawn(move || call(&other, "echo", json!({})));
+        let c = server.calls.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(c.pane, Some(8));
+        c.reply.send(Ok(json!(1))).unwrap();
+        client.join().unwrap().unwrap();
+        server.forget(7);
+        assert_eq!(call(&again, "get_state", json!({})), Err("bad token".into()));
     }
 }
