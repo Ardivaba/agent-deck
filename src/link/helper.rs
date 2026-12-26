@@ -8,7 +8,7 @@ use super::parcel::{Item, hash};
 use super::wire::plain;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -82,6 +82,8 @@ pub struct Allowed {
     pub tests: Vec<Test>,
     pub tests_by_itself: bool,
     pub updates_by_itself: bool,
+    /// Folders an update has changed since the user last said yes to a test that uses them.
+    pub changed: BTreeSet<String>,
 }
 
 /// What a job wants from the helper.
@@ -131,16 +133,26 @@ pub struct Outcome {
     pub out: Option<PathBuf>,
     /// Agent Deck itself has a new version now, so its window has to be started again.
     pub restart: bool,
+    /// Folders that have got something new.
+    pub changed: Vec<String>,
 }
 
 impl Outcome {
     pub fn new(state: &'static str, said: impl Into<String>) -> Self {
         let said = said.into();
-        Self { state, tried: said.clone(), said, not_tried: "nothing".into(), numbers: Value::Null, answers: Value::Null, out: None, restart: false }
+        Self { state, tried: said.clone(), said, not_tried: "nothing".into(), numbers: Value::Null, answers: Value::Null, out: None, restart: false, changed: Vec::new() }
     }
 }
 
 impl Allowed {
+    /// Folders of this test that an update has changed since the user last said yes to it: it may do something
+    /// else now than what was allowed, so it asks again, whatever the switches say.
+    pub fn changed_for(&self, name: &str) -> Vec<String> {
+        let Some(test) = self.tests.iter().find(|t| t.name == name) else { return Vec::new() };
+        let uses = |folder: &&String| test.folder == **folder || test.run.iter().any(|a| a.contains(&format!("{{{folder}}}")));
+        self.changed.iter().filter(uses).cloned().collect()
+    }
+
     /// What the chosen folders propose, without what is allowed in just this form.
     pub fn offered(&self) -> Vec<Test> {
         let mut all: Vec<Test> = Vec::new();
@@ -236,7 +248,13 @@ impl Allowed {
         let (state, said) = loop {
             if let Some(code) = group.done() {
                 let code = code.map_or_else(|| "no number".to_owned(), |c| c.to_string());
-                break (if code == "0" { "passed" } else { "failed" }, format!("It ended with {code} after {:.0} s", begun.elapsed().as_secs_f32()));
+                let state = match code.as_str() {
+                    "0" => "passed",
+                    "3" => "unclear",
+                    _ => "failed",
+                };
+                let more = if code == "3" { ", which says that it couldn't be tried" } else { "" };
+                break (state, format!("It ended with {code} after {:.0} s{more}", begun.elapsed().as_secs_f32()));
             }
             if stop.load(Ordering::Relaxed) {
                 break ("unclear", "It was stopped on this PC before it was done".to_owned());
@@ -271,6 +289,7 @@ impl Allowed {
     /// Bring folders to what their own upstream has, only forward and only where nothing of the user's is touched.
     fn update(&self, names: &[String], stop: &Arc<AtomicBool>) -> Outcome {
         let mut lines = Vec::new();
+        let mut changed = Vec::new();
         let mut good = true;
         for name in names {
             let done = match self.folders.get(name) {
@@ -279,11 +298,15 @@ impl Allowed {
                 Some(path) => update_one(path, stop),
             };
             good &= done.is_ok();
-            lines.push(format!("{name}: {}", done.unwrap_or_else(|e| e)));
+            if done.as_ref().is_ok_and(|(_, new)| *new) {
+                changed.push(name.clone());
+            }
+            lines.push(format!("{name}: {}", done.map_or_else(|e| e, |(said, _)| said)));
         }
         let mut o = Outcome::new(if good { "passed" } else { "failed" }, plain(&lines.join("; "), 300, false));
         o.tried = plain(&lines.join("\n"), 4000, true);
         let own = |name: &String| self.folders.get(name).is_some_and(|p| crate::detach::root().is_some_and(|r| r == p));
+        o.changed = changed;
         o.restart = names.iter().any(own) && crate::detach::is_behind();
         o
     }
@@ -303,6 +326,9 @@ fn name_of(program: &Path) -> String {
 fn find_program(name: &str, here: &Path) -> Result<PathBuf, String> {
     let path = Path::new(name);
     let ends = |p: &Path| !cfg!(windows) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if path.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err(format!("{name} leads out of the folder"));
+    }
     if path.is_absolute() || path.components().count() > 1 {
         let path = here.join(path);
         return if path.is_file() && ends(&path) { Ok(path) } else { Err(format!("{} isn't a program", path.display())) };
@@ -326,9 +352,10 @@ fn keep_end(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The files a test left in its folder, as a parcel lists them. What a parcel can't carry stays here.
-pub fn files_of(out: &Path) -> Vec<(PathBuf, Item)> {
+/// The files a test left in its folder, as a parcel lists them, and how many a parcel can't carry.
+pub fn files_of(out: &Path) -> (Vec<(PathBuf, Item)>, usize) {
     let mut found = Vec::new();
+    let mut left = 0;
     let mut room = 200u64 << 20;
     let mut folders = vec![(out.to_path_buf(), String::from("files"))];
     while let Some((dir, below)) = folders.pop() {
@@ -346,17 +373,20 @@ pub fn files_of(out: &Path) -> Vec<(PathBuf, Item)> {
             {
                 room -= size;
                 found.push((entry.path(), Item { path: name, size, sha256 }));
+            } else {
+                left += 1;
             }
         }
     }
-    found
+    (found, left)
 }
 
 /// The answers of a result: the test's own if they fit the job's sentences, else the same for each.
 pub fn answers(o: &Outcome, asked: usize) -> Value {
     let fits = |a: &Value| (a["ok"].is_boolean() || a["ok"].is_null()) && a["said"].as_str().is_some_and(|s| s.chars().count() <= 300);
     match o.answers.as_array() {
-        Some(own) if own.len() == asked && own.iter().all(fits) && (o.state != "passed" || own.iter().all(|a| a["ok"] == true)) => {
+        // They have to agree with how it ended.
+        Some(own) if own.len() == asked && own.iter().all(fits) && (o.state == "passed") == own.iter().all(|a| a["ok"] == true) => {
             o.answers.clone()
         }
         _ => {
@@ -400,7 +430,8 @@ fn git(program: &Path, dir: &Path, hooks: &Path, args: &[&str], stop: &Arc<Atomi
     if code == Some(0) { Ok(text) } else { Err(plain(text.lines().last().unwrap_or("git failed"), 200, false)) }
 }
 
-fn update_one(path: &Path, stop: &Arc<AtomicBool>) -> Result<String, String> {
+/// What was done, and whether something new has come.
+fn update_one(path: &Path, stop: &Arc<AtomicBool>) -> Result<(String, bool), String> {
     let program = find_program("git", path)?;
     let mut mark = [0u8; 6];
     getrandom::fill(&mut mark).map_err(|e| e.to_string())?;
@@ -417,7 +448,7 @@ fn update_one(path: &Path, stop: &Arc<AtomicBool>) -> Result<String, String> {
         run(&["fetch", "--no-tags", "--quiet"]).map_err(|e| format!("couldn't fetch: {e}"))?;
         let there = run(&["rev-parse", "@{upstream}"])?;
         if before == there {
-            return Ok(format!("was at {} already, the newest of {branch}", &before[..12.min(before.len())]));
+            return Ok((format!("was at {} already, the newest of {branch}", &before[..12.min(before.len())]), false));
         }
         if run(&["merge-base", "--is-ancestor", "HEAD", "@{upstream}"]).is_err() {
             return Err(format!("has commits of its own that {branch} doesn't have; nothing was touched"));
@@ -425,7 +456,7 @@ fn update_one(path: &Path, stop: &Arc<AtomicBool>) -> Result<String, String> {
         let many = run(&["rev-list", "--count", "HEAD..@{upstream}"])?;
         run(&["merge", "--ff-only", "--quiet", "@{upstream}"]).map_err(|e| format!("couldn't be brought forward: {e}"))?;
         let after = run(&["rev-parse", "HEAD"])?;
-        Ok(format!("{many} new commits of {branch}, now at {}", &after[..12.min(after.len())]))
+        Ok((format!("{many} new commits of {branch}, now at {}", &after[..12.min(after.len())]), true))
     })();
     let _ = fs::remove_file(hooks.with_extension("txt"));
     let _ = fs::remove_dir_all(&hooks);

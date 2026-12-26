@@ -113,7 +113,13 @@ pub fn helper_answers(mail: &mut Mailbox, id: &str, o: &Outcome) -> Result<(), S
     for (key, value) in [("state", json!(o.state)), ("answers", answers), ("tried", json!(o.tried)), ("not_tried", json!(o.not_tried))] {
         result.insert(key.into(), value);
     }
-    let files: Vec<Value> = o.out.iter().flat_map(|out| helper::files_of(out)).map(|(from, i)| json!({"from": from, "as": i.path})).collect();
+    let (files, left) = o.out.as_deref().map(helper::files_of).unwrap_or_default();
+    let files: Vec<Value> = files.into_iter().map(|(from, i)| json!({"from": from, "as": i.path})).collect();
+    if left > 0 {
+        let more = format!("{left} files the test left weren't sent: too many, too large, or of a kind that isn't carried");
+        let said = if o.not_tried == "nothing" { more } else { format!("{}. {more}", o.not_tried) };
+        result.insert("not_tried".into(), json!(said));
+    }
     let mut whole = result.clone();
     if o.numbers.is_object() {
         whole.insert("numbers".into(), o.numbers.clone());

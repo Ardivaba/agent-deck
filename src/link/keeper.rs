@@ -55,7 +55,7 @@ pub enum Event {
     UpdatesByThemselves(bool),
     Answer(String, bool),
     StopHelper,
-    Unanswered(String),
+    Unanswered(String, &'static str),
     RestartNow { panes: usize, dir: Option<PathBuf> },
     Restarted { back: usize },
     Helped(String, Outcome),
@@ -544,7 +544,12 @@ impl Keeper {
         let allowed = &self.settings.helper;
         let asks = self.wishes.iter().filter(|(_, wish, yes)| !yes && !self.by_itself(wish)).filter_map(|(id, wish, _)| {
             let job = self.mail.as_ref()?.job(id)?;
-            Some(Ask { id: id.clone(), title: job.title.clone(), by: job.by.clone(), what: wish.words() })
+            let changed = match wish {
+                Wish::Test(name) => allowed.changed_for(name),
+                Wish::Update(_) => Vec::new(),
+            };
+            let news = if changed.is_empty() { String::new() } else { format!(" (updated since your last yes: {})", changed.join(", ")) };
+            Some(Ask { id: id.clone(), title: job.title.clone(), by: job.by.clone(), what: wish.words() + &news })
         });
         Helper {
             here: true,
@@ -564,7 +569,7 @@ impl Keeper {
 
     fn by_itself(&self, wish: &Wish) -> bool {
         match wish {
-            Wish::Test(_) => self.settings.helper.tests_by_itself,
+            Wish::Test(name) => self.settings.helper.tests_by_itself && self.settings.helper.changed_for(name).is_empty(),
             Wish::Update(_) => self.settings.helper.updates_by_itself,
         }
     }
@@ -661,6 +666,10 @@ impl Keeper {
     fn helped(&mut self, id: &str, outcome: &Outcome) {
         self.helping = None;
         self.log.add(&format!("the helper is done with {id}: {}", outcome.state));
+        if !outcome.changed.is_empty() {
+            self.settings.helper.changed.extend(outcome.changed.iter().cloned());
+            self.save();
+        }
         if let (true, Some(root)) = (outcome.restart, crate::detach::root()) {
             // The answer comes after the restart.
             let plan = Plan {
@@ -932,6 +941,12 @@ impl Keeper {
                 if let Some(at) = self.wishes.iter().position(|w| w.0 == id) {
                     if yes {
                         self.wishes[at].2 = true;
+                        if let Wish::Test(name) = &self.wishes[at].1 {
+                            for folder in self.settings.helper.changed_for(name) {
+                                self.settings.helper.changed.remove(&folder);
+                            }
+                            self.save();
+                        }
                     } else {
                         self.wishes.remove(at);
                         let mut o = Outcome::new("declined", "The user of this PC said no");
@@ -955,9 +970,9 @@ impl Keeper {
                     Err(e) => self.end_restart("failed", |_| format!("The restart couldn't be begun: {e}")),
                 }
             }
-            Event::Unanswered(id) => {
+            Event::Unanswered(id, why) => {
                 if self.mail.as_ref().and_then(|m| m.job(&id)).is_some_and(|j| j.theirs && j.state == "taken") {
-                    let mut o = Outcome::new("unclear", "The helper took it and then stood still for an hour without an answer");
+                    let mut o = Outcome::new("unclear", why);
                     o.not_tried = "It isn't known what of it was done".into();
                     self.helped_without(&id, &o);
                 }

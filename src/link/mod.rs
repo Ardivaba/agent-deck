@@ -277,9 +277,9 @@ impl Link {
         self.shared.board().helper.here
     }
 
-    /// An agent took this job and never answered it.
-    pub fn unanswered(&self, id: &str) {
-        self.order(Event::Unanswered(id.into()));
+    /// An agent took this job and won't answer it any more. Nothing happens if it has.
+    pub fn unanswered(&self, id: &str, why: &'static str) {
+        self.order(Event::Unanswered(id.into(), why));
     }
 
     /// Yes or no to something in `Helper::asks`.

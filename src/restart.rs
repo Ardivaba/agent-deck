@@ -200,6 +200,33 @@ mod system {
         }
     }
 
+    /// When a program was begun, in tenths of a microsecond.
+    fn begun(pid: u32) -> Option<u64> {
+        with(pid, PROCESS_QUERY_LIMITED_INFORMATION, None, |h| {
+            let mut t = [windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            let [a, b, c, d] = &mut t;
+            // SAFETY: four places for four times, and an open handle.
+            let ok = unsafe { GetProcessTimes(h, a, b, c, d) } != 0;
+            ok.then(|| u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
+        })
+    }
+
+    /// Does an agent have something running in the background? What was begun with it are its own servers.
+    pub fn agent_runs_something(pid: u32) -> bool {
+        let all = programs();
+        let Some(first) = begun(pid) else { return false };
+        let mut below = vec![pid];
+        let mut at = 0;
+        while at < below.len() {
+            let parent = below[at];
+            below.extend(all.iter().filter(|(p, up, _)| *up == parent && *p != parent && !below.contains(p)).map(|(p, ..)| *p).collect::<Vec<_>>());
+            at += 1;
+        }
+        let own = ["conhost.exe", "openconsole.exe", "agent-deck.exe", "deckctl.exe"];
+        let named = |p: u32| all.iter().any(|(q, _, name)| *q == p && own.contains(&name.as_str()));
+        below[1..].iter().any(|p| !named(*p) && begun(*p).is_some_and(|t| t > first + 60 * 10_000_000))
+    }
+
     pub fn runs_something(pid: u32) -> bool {
         programs().iter().any(|(_, parent, name)| *parent == pid && name != "conhost.exe" && name != "openconsole.exe")
     }
@@ -219,11 +246,15 @@ mod system {
         }
     }
 
+    pub fn agent_runs_something(_pid: u32) -> bool {
+        false
+    }
+
     pub fn runs_something(pid: u32) -> bool {
         Command::new("pgrep").args(["-P", &pid.to_string()]).status().is_ok_and(|s| s.success())
     }
 }
 
 /// Does a shell with this number run a program just now?
-pub use system::runs_something;
+pub use system::{agent_runs_something, runs_something};
 use system::{alive, end};

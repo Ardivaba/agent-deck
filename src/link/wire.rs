@@ -76,10 +76,16 @@ pub fn steers(c: char) -> bool {
     c.is_control() && c != '\n' || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Plain words of at most `most` letters, in one line or several.
+/// Letters nobody sees: two names could look alike with them.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{115f}' | '\u{1160}' | '\u{3164}')
+}
+
+/// Plain words of at most `most` letters, in one line or several. One line is a name or a title, and holds
+/// nothing that can't be seen; several lines are what somebody says, where such letters join pictures.
 pub fn plain(text: &str, most: usize, lines: bool) -> String {
     let text = text.replace("\r\n", "\n").replace('\t', " ");
-    text.chars().filter(|c| !steers(*c)).map(|c| if c == '\n' && !lines { ' ' } else { c }).take(most).collect()
+    text.chars().filter(|c| !steers(*c) && (lines || !unseen(*c))).map(|c| if c == '\n' && !lines { ' ' } else { c }).take(most).collect()
 }
 
 /// All there is. Nothing here can start a program, change a setting or type into a pane.

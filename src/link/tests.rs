@@ -712,7 +712,7 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     let propose = |tests: Vec<Value>| std::fs::write(game.join("agent-deck.json"), json!({"tests": tests}).to_string()).unwrap();
     let good = test("Good", &["cmd", "/c", "copy", "agent-deck.json", "{out}\\seen.json"], 9);
     let more = vec![
-        test("Bad", &["cmd", "/c", "exit", "3"], 9),
+        test("Bad", &["cmd", "/c", "exit", "4"], 9),
         test("Endless", &["cmd", "/c", "ping", "-n", "60", "127.0.0.1"], 2),
         test("Long", &["cmd", "/c", "ping", "-n", "60", "127.0.0.1"], 50),
         test("Set", &["MY_WORD=from {game}", "cmd", "/c", "echo", "%MY_WORD%", "a=b"], 9),
@@ -720,6 +720,11 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
         test("Elsewhere", &["{other}\\x.exe"], 9),
         test("Local", &["evil.exe"], 9),
         test("Batch", &["{game}\\run.bat"], 9),
+        test("Not tried", &["cmd", "/c", "exit", "3"], 9),
+        test("Outside", &["../outside.exe"], 9),
+        test("Many", &["cmd", "/c", "for /L %i in (1,1,160) do @echo x>%AGENT_DECK_OUT%\\%i.txt"], 9),
+        test("Only yes", &["cmd", "/c", "copy own.json %AGENT_DECK_OUT%\\answers.json & exit 1"], 9),
+        test("Goo\u{200b}d", &["cmd"], 1),
         test("Too long", &["cmd"], 61),
         test("Two\nlines", &["cmd"], 1),
     ];
@@ -733,7 +738,7 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     wait("the line", || connected(&one) && connected(&two));
     assert!(!one.helper().here);
     two.add_folder(game.clone());
-    wait("what the folder proposes", || two.helper().offered.len() == 9);
+    wait("what the folder proposes", || two.helper().offered.len() == 13);
     assert!(two.helper().tests.is_empty() && !two.helper().offered.iter().any(|t| t.name.starts_with("T")));
     // Nothing is allowed yet, so nobody can wish for it.
     wait("what the helper can", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["folders"] == json!(["game"]));
@@ -749,8 +754,8 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     for t in two.helper().offered {
         two.allow_test(&t);
     }
-    wait("the list", || two.helper().tests.len() == 9 && two.helper().offered.is_empty());
-    wait("the other side to know", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["tests"].as_array().unwrap().len() == 9);
+    wait("the list", || two.helper().tests.len() == 13 && two.helper().offered.is_empty());
+    wait("the other side to know", || tool(&one, "x", "job_list", json!({})).unwrap()["helper_there"]["tests"].as_array().unwrap().len() == 13);
 
     // It waits for a click, and agents can't take it.
     let id = wish(&one, json!({"test": "Good"})).unwrap();
@@ -775,11 +780,13 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     // Without asking, from now on.
     two.set_tests_by_itself(true);
     for (name, state, said) in [
-        ("Bad", "failed", "ended with 3"),
+        ("Bad", "failed", "ended with 4"),
         ("Endless", "failed", "wasn't done after 2"),
         ("Elsewhere", "unclear", "folder other hasn't been chosen"),
         ("Local", "unclear", "wasn't found"),
         ("Batch", "unclear", "isn't a program"),
+        ("Not tried", "unclear", "couldn't be tried"),
+        ("Outside", "unclear", "leads out of the folder"),
     ] {
         let id = wish(&one, json!({"test": name})).unwrap();
         let r = result_of(&room, &one, &id);
@@ -788,6 +795,10 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     }
     let r = result_of(&room, &one, &wish(&one, json!({"test": "Says more"})).unwrap());
     assert_eq!((&r["numbers"]["seconds"], &r["answers"][1]["said"]), (&json!(62), &json!("second")));
+    let r = result_of(&room, &one, &wish(&one, json!({"test": "Many"})).unwrap());
+    assert!(r["files"].as_array().unwrap().len() == 150 && r["not_tried"].as_str().unwrap().starts_with("11 files"), "{r}");
+    let r = result_of(&room, &one, &wish(&one, json!({"test": "Only yes"})).unwrap());
+    assert!(r["state"] == "failed" && r["answers"].as_array().unwrap().iter().all(|a| a["ok"] == false), "{r}");
     let id = wish(&one, json!({"test": "Set"})).unwrap();
     assert_eq!(result_of(&room, &one, &id)["state"], "passed");
     let printed = std::fs::read_to_string(room.at(&format!("one/mailbox/in/{id}/files/printed.txt"))).unwrap();
@@ -824,7 +835,7 @@ fn the_helper_runs_only_what_its_user_has_allowed() {
     wait("the settings", || two.helper().tests_by_itself);
     two.forget();
     wait("the switch", || !room.settings("two").helper.tests_by_itself);
-    assert_eq!(room.settings("two").helper.tests.len(), 9);
+    assert_eq!(room.settings("two").helper.tests.len(), 13);
 }
 
 #[test]
@@ -881,6 +892,25 @@ fn an_update_only_goes_forward_and_leaves_ones_own_work_alone() {
     two.set_updates_by_itself(true);
     let r = result_of(&room, &one, &wish(&one, json!({"update": ["clean"]})).unwrap());
     assert!(r["state"] == "passed" && r["tried"].as_str().unwrap().contains("already"), "{r}");
+    // A test whose folder an update has changed asks once again, though nobody has to be asked otherwise.
+    if cfg!(windows) {
+        write("clean/agent-deck.json", r#"{"tests": [{"name": "Look", "run": ["cmd", "/c", "type", "a.txt"], "minutes": 1}]}"#);
+        wait("the test", || two.helper().offered.len() == 1);
+        two.allow_test(&two.helper().offered[0]);
+        two.set_tests_by_itself(true);
+        wait("the other side to know", || wish(&one, json!({"test": "Look"})).is_ok());
+        wait("the question", || two.helper().asks.len() == 1);
+        assert!(two.helper().asks[0].what.contains("updated since your last yes: clean"), "{:?}", two.helper().asks);
+        two.answer(&two.helper().asks[0].id, true);
+        let run = || result_of(&room, &one, &wish(&one, json!({"test": "Look"})).unwrap())["state"].clone();
+        assert_eq!(run(), "passed", "not asked a second time");
+        commit("four");
+        result_of(&room, &one, &wish(&one, json!({"update": ["clean"]})).unwrap());
+        let id = wish(&one, json!({"test": "Look"})).unwrap();
+        wait("the question again", || two.helper().asks.first().is_some_and(|a| a.id == id));
+        two.answer(&id, true);
+        assert_eq!(result_of(&room, &one, &id)["state"], "passed");
+    }
     let before = git("split", &["rev-parse", "HEAD"]);
     let r = result_of(&room, &one, &wish(&one, json!({"update": ["changed", "split", "plain", "clean"]})).unwrap());
     let said = r["tried"].as_str().unwrap();

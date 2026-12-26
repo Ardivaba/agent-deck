@@ -158,7 +158,7 @@ pub fn page(ui: &mut Ui, palette: &Palette, other: &str, helper: &Helper, sure: 
     let (mut tests, mut updates) = (helper.tests_by_itself, helper.updates_by_itself);
     // (above the two switches: below them it would be cut off first)
     if tests && updates {
-        ui.label(RichText::new(format!("Both are on: {other}'s agents can change what these tests do and run them here without you.")).size(12.0).color(palette.ansi[11]));
+        ui.label(RichText::new("Both are on. An update can change what a test does, so a test whose folder has just been updated asks you once again.").size(12.0).color(palette.ansi[11]));
     }
     if ui.checkbox(&mut tests, "Run these tests without asking me").changed() {
         todo.push(Do::TestsByItself(tests));

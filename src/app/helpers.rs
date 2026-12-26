@@ -95,7 +95,8 @@ impl App {
             let done = match state {
                 Some("waiting") => stands > after(AGAIN),
                 Some("taken") if stands > after(STANDS) => {
-                    self.together.link().unanswered(helper.job.as_deref().unwrap_or(""));
+                    let why = "The helper took it and then stood still for an hour without an answer";
+                    self.together.link().unanswered(helper.job.as_deref().unwrap_or(""), why);
                     true
                 }
                 Some("taken") => false,
@@ -192,9 +193,17 @@ impl App {
         // Small and side by side, below all the others.
         if !new.is_empty() {
             let row = Node::split(Dir::Row, new.iter().map(|id| Node::Leaf(*id)));
-            self.layout = Some(match before {
-                Some(tree) => Node::Split { dir: Dir::Column, children: vec![(2.2, tree), (1.0, row)] },
-                None => row,
+            let beside = self.panes.values().filter(|p| p.spec.helper.is_some() && !new.contains(&p.spec.id)).map(|p| p.spec.id).max();
+            self.layout = Some(match (before, beside) {
+                (Some(mut tree), Some(beside)) => {
+                    // Their siblings are there: right of the last one.
+                    for id in new.iter().rev() {
+                        tree.insert(beside, *id, Side::Right);
+                    }
+                    tree
+                }
+                (Some(tree), None) => Node::Split { dir: Dir::Column, children: vec![(2.2, tree), (1.0, row)] },
+                (None, _) => row,
             });
             self.maximized = None;
             self.focused = focused.or(new.first().copied());
@@ -207,29 +216,35 @@ impl App {
         let dim = mix(palette.fg, palette.bg, 0.35);
         let mut answer = None;
         let other = self.together.other().unwrap_or_else(|| "the other PC".into());
-        let above = pos2(ctx.content_rect().center().x, ctx.content_rect().min.y + 60.0);
+        let screen = ctx.content_rect();
+        let low = screen.height() < 620.0;
+        let above = pos2(screen.center().x, screen.min.y + if low { 42.0 } else { 60.0 });
+        let height = (screen.height() - if low { 150.0 } else { 190.0 }).max(80.0);
         egui::Window::new("Helpers").pivot(Align2::CENTER_TOP).default_pos(above).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.set_width(560.0);
+            ui.set_width((screen.width() - 44.0).min(560.0));
             ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(RichText::new(format!("Start {} helpers?", question.wish.count)).size(17.0).strong());
-            ui.label(format!(
-                "Each is a Claude on your own login, in a pane of its own. When a job from {other} waits, a free \
-                 one is started afresh with these words, and nothing else is ever said to it:"
-            ));
-            Frame::new().fill(palette.bg).stroke(Stroke::new(1.0, mix(palette.bg, palette.fg, 0.3))).corner_radius(6).inner_margin(10).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
+            // Everything scrolls but the buttons, so that they stay in reach in a small window.
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                ui.label(RichText::new(format!("Start {} helpers?", question.wish.count)).size(17.0).strong());
+                ui.label(format!(
+                    "Each is a Claude on your own login, in a pane of its own. When a job from {other} waits, a free one is \
+                     started afresh with these words, and nothing else is ever said to it:"
+                ));
+                Frame::new().fill(palette.bg).stroke(Stroke::new(1.0, mix(palette.bg, palette.fg, 0.3))).corner_radius(6).inner_margin(10).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(&question.wish.line).monospace().size(12.5)).wrap().selectable(true));
                 });
+                ui.colored_label(dim, "{job} is the job's number, {name} the pane's name, {folder} a folder of its own. The helpers keep these words, also if the file changes later.");
+                ui.colored_label(dim, format!("They start in {}", question.wish.folder.display()));
+                ui.separator();
+                ui.label("They run in Claude's auto mode: they judge themselves what is safe to do on your PC, and don't ask you.");
+                ui.label("What they do counts against your own Claude limits, up to all of them at once, also while you are away. Without a job they use nothing.");
+                ui.label("To stop one, close its pane.");
+                for (_, number, make) in &mut question.there {
+                    ui.checkbox(make, format!("{} is there already. Make it one of these: it starts afresh, and a /loop of its own ends", helpers::name(*number)));
+                }
+                ui.separator();
+                ui.colored_label(dim, "Claude asks you in the first one whether you trust that folder; the others follow then. They come back by themselves whenever Agent Deck opens this workspace.");
             });
-            ui.colored_label(dim, "{job} is the job's number, {name} the pane's name, {folder} a folder of its own. The helpers keep these words, also if the file changes later.");
-            ui.colored_label(dim, format!("They start in {}", question.wish.folder.display()));
-            ui.separator();
-            ui.label("They run in Claude's auto mode: they judge themselves what is safe to do on your PC, and don't ask you.");
-            for (_, number, make) in &mut question.there {
-                ui.checkbox(make, format!("{} is there already. Make it one of these: it starts afresh, and a /loop of its own ends", helpers::name(*number)));
-            }
-            ui.separator();
-            ui.colored_label(dim, "Claude asks you in the first one whether you trust that folder; the others follow then. They come back by themselves whenever Agent Deck opens this workspace.");
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Start").strong()).clicked() {
                     answer = Some(true);

@@ -381,7 +381,9 @@ impl App {
 
     fn close(&mut self, id: PaneId) {
         let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
-        self.panes.remove(&id);
+        if let Some(job) = self.panes.remove(&id).and_then(|p| p.spec.helper?.job) {
+            self.together.link().unanswered(&job, "The helper took it, and then its pane was closed");
+        }
         self.guests.remove(&id);
         if let Some(server) = &self.server {
             server.forget(id);
@@ -1710,8 +1712,9 @@ impl App {
         }
         self.next_restart_look = Instant::now() + Duration::from_secs(1);
         let works = |p: &Pane| {
-            let shell = p.spec.kind == Kind::Shell && p.session.as_ref().ok().and_then(|s| s.pid).is_some_and(crate::restart::runs_something);
-            p.status() == Status::Working || shell && p.status() != Status::Exited
+            let busy = |pid| if p.spec.kind == Kind::Shell { crate::restart::runs_something(pid) } else { crate::restart::agent_runs_something(pid) };
+            let busy = p.session.as_ref().ok().and_then(|s| s.pid).is_some_and(busy);
+            p.status() == Status::Working || busy && p.status() != Status::Exited
         };
         if self.panes.values().any(works) {
             self.calm_since = Instant::now();

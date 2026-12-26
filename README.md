@@ -109,12 +109,12 @@ in the link's window, and only a click there changes it: no job, no agent and no
   starts again with the new version as soon as nobody has worked in it for 20 seconds, and opens its panes again. A
   guard, a second process of the old version, goes back to it if the new one isn't up and connected within a minute.
 
-Each job asks for a click, unless you turn on "without asking" for tests or for updates. With both on, whoever can push
-to those branches can change what the tests do and have them run on your PC: turn on both only for people you trust with it.
+Each job asks for a click, unless you turn on "without asking" for tests or for updates. An update can change what a test
+does without changing its command. So with both on, a test asks once again after an update of a folder it uses.
 
 `agent-deck.json` in a folder: `{"tests": [{"name": "Room 1 for a minute", "run": ["SAVES={out}/saves", "./game.exe", "--room", "1"],
 "minutes": 3}]}`. `NAME=value` in front sets variables, `{name}` is a chosen folder, `{out}` a folder whose files are sent back. The
-number the program ends with decides: 0 is passed. If it writes `answers.json` into `{out}`, with `numbers` and an `answers` list, those go into
+number the program ends with decides: 0 is passed, 3 is unclear (it couldn't be tried), all others failed. If it writes `answers.json` into `{out}`, with `numbers` and an `answers` list, those go into
 the result. An agent on the other PC asks with `job_send` and `"helper": {"test": "Room 1 for a minute"}` or `{"update": ["agent-deck"]}`.
 
 ### Helpers
