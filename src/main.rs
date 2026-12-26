@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use agent_deck::{app, control, detach};
+use agent_deck::{app, control, detach, restart};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -9,8 +9,11 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("mcp") => control::run_mcp(&args[1..]),
         Some("hook") => control::run_hook(&args[1..]),
+        Some("guard") => restart::guard(&args[1..]),
         _ if detach::hand_over(&args) => Ok(()),
-        dir => run_window(dir.map(PathBuf::from)),
+        // Open the last workspace at once: a restart after an update.
+        Some("--reopen") => run_window(args.get(1).map(PathBuf::from), true),
+        dir => run_window(dir.map(PathBuf::from), false),
     };
     if let Err(e) = result {
         eprintln!("agent-deck: {e}");
@@ -18,7 +21,11 @@ fn main() {
     }
 }
 
-fn run_window(dir: Option<PathBuf>) -> Result<(), String> {
+fn run_window(dir: Option<PathBuf>, reopen: bool) -> Result<(), String> {
+    detach::remember_root();
+    if reopen {
+        restart::opened();
+    }
     // Panes inherit this environment. Drop what identifies the terminal or agent session we were
     // started from, or agents would believe they run nested inside it.
     for name in [
@@ -59,7 +66,7 @@ fn run_window(dir: Option<PathBuf>) -> Result<(), String> {
         persistence_path: std::env::var_os("AGENT_DECK_CONFIG").map(|c| PathBuf::from(c).with_file_name("window.ron")),
         ..Default::default()
     };
-    eframe::run_native("agent-deck", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, dir)?))))
+    eframe::run_native("agent-deck", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, dir, reopen)?))))
         .map_err(|e| e.to_string())
 }
 

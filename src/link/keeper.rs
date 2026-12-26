@@ -7,6 +7,7 @@ use super::settings::{Paired, Settings, write_whole};
 use super::talk;
 use super::wire::{self, CHUNK, Frame, Message, Purpose, Reader, Screen, Spoken, What, Wire, plain};
 use super::{Shared, State, tools};
+use crate::restart::{Plan, Stage};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read};
@@ -53,6 +54,8 @@ pub enum Event {
     UpdatesByThemselves(bool),
     Answer(String, bool),
     StopHelper,
+    RestartNow { panes: usize, dir: Option<PathBuf> },
+    Restarted { back: usize },
     Helped(String, Outcome),
     Tool { by: String, tool: String, args: Value, reply: SyncSender<Result<Value, String>> },
     Quit,
@@ -301,7 +304,7 @@ fn call(paired: &Paired, place: Place) -> Result<(Wire, Reader), String> {
     wire::call(stream, Purpose::Line, |_| key).map_err(|e| format!("No line: {e}"))
 }
 
-enum Stage {
+enum Leg {
     Offered,
     Streaming { index: usize, file: File, left: u64 },
     Sent,
@@ -309,7 +312,7 @@ enum Stage {
 
 struct Sending {
     parcel: Parcel,
-    stage: Stage,
+    stage: Leg,
     since: Instant,
 }
 
@@ -345,6 +348,9 @@ pub struct Keeper {
     helping: Option<(Running, Arc<AtomicBool>)>,
     /// What the helper on the other PC can do.
     can: Value,
+    /// An update of Agent Deck itself, until its job is answered.
+    restart: Option<Plan>,
+    broken: Option<Instant>,
     next_look: Instant,
     trouble: Option<String>,
 }
@@ -378,6 +384,8 @@ impl Keeper {
             wishes: Vec::new(),
             helping: None,
             can: Value::Null,
+            restart: None,
+            broken: None,
             next_look: now,
             trouble: None,
         }
@@ -386,7 +394,7 @@ impl Keeper {
     pub fn run(mut self, events: Receiver<Event>) {
         loop {
             self.tick();
-            let busy = matches!(self.sending, Some(Sending { stage: Stage::Streaming { .. }, .. }));
+            let busy = matches!(self.sending, Some(Sending { stage: Leg::Streaming { .. }, .. }));
             let mut next = match events.recv_timeout(Duration::from_millis(if busy { 0 } else { 100 })) {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -440,6 +448,8 @@ impl Keeper {
         put!(folder, self.settings.talk_folder.clone());
         put!(trouble, self.trouble.clone());
         put!(helper, self.helper());
+        put!(restart, self.restart.as_ref().is_some_and(|p| p.stage == Stage::Wanted));
+        put!(broken, self.broken);
         put!(jobs, self.mail.as_ref().map(Mailbox::list).unwrap_or_default());
         drop(board);
         if changed {
@@ -492,6 +502,7 @@ impl Keeper {
                 Err(e) => self.say_trouble(format!("The mailbox can't be opened: {e}")),
             }
         }
+        self.find_restart();
         self.find_wishes();
         let folder = self.settings.talk_folder.clone().filter(|_| self.keeps_talk());
         if self.files.as_ref().map(|f| f.folder().to_path_buf()) != folder {
@@ -548,7 +559,7 @@ impl Keeper {
             }
         }
         for job in mail.theirs("taken") {
-            let running = self.helping.as_ref().is_some_and(|(r, _)| r.id == job.id);
+            let running = self.helping.as_ref().is_some_and(|(r, _)| r.id == job.id) || self.restart.as_ref().is_some_and(|p| p.id == job.id);
             if !running && wish(mail, &job.id).is_some() {
                 let mut o = Outcome::new("unclear", "Agent Deck was closed on this PC before it was done");
                 o.not_tried = "The rest of it".into();
@@ -557,8 +568,38 @@ impl Keeper {
         }
     }
 
+    /// A restart for an update that was begun, by this window or the one before it.
+    fn find_restart(&mut self) {
+        self.restart = Plan::load(&self.home).filter(|_| self.takes_jobs());
+        match self.restart.as_ref().map(|p| p.stage) {
+            Some(Stage::Back) => self.end_restart("failed", |p| format!("Not restarted: {}. The old version runs again.", p.why)),
+            Some(Stage::Wanted) if !crate::detach::is_behind() => self.end_restart("passed", |_| "The window was restarted by hand.".into()),
+            Some(Stage::Done) => self.restart = None,
+            Some(Stage::Starting | Stage::Opened) if self.restart.as_ref().is_some_and(|p| p.window != std::process::id()) => {
+                self.end_restart("unclear", |_| "The restart was broken off.".into());
+            }
+            _ => {}
+        }
+    }
+
+    /// Answer the job that asked for the update.
+    fn end_restart(&mut self, state: &'static str, words: impl FnOnce(&Plan) -> String) {
+        let Some(plan) = self.restart.take() else { return };
+        let mut o = Outcome::new(state, words(&plan));
+        o.tried = format!("{}\n{}", plan.tried, o.said);
+        self.helped_without(&plan.id, &o);
+        if state == "failed" {
+            self.say_trouble(o.said);
+        }
+        Plan::remove(&self.home);
+        self.next_look = Instant::now();
+    }
+
     /// Begin the next thing that may be begun. One at a time.
     fn help(&mut self) {
+        if self.restart.is_some() {
+            return;
+        }
         let allowed = self.settings.helper.clone();
         // What isn't on the list is turned down without asking anybody.
         let unknown = |wish: &Wish| matches!(wish, Wish::Test(name) if !allowed.tests.iter().any(|t| t.name == *name));
@@ -591,6 +632,23 @@ impl Keeper {
 
     fn helped(&mut self, id: &str, outcome: &Outcome) {
         self.helping = None;
+        if let (true, Some(root)) = (outcome.restart, crate::detach::root()) {
+            // The answer comes after the restart.
+            let plan = Plan {
+                id: id.into(),
+                tried: outcome.tried.clone(),
+                stage: Stage::Wanted,
+                root: root.into(),
+                panes: 0,
+                dir: None,
+                window: std::process::id(),
+                why: String::new(),
+            };
+            if plan.save(&self.home).is_ok() {
+                self.restart = Some(plan);
+                return;
+            }
+        }
         if let Some(mail) = &mut self.mail
             && let Err(why) = tools::helper_answers(mail, id, outcome)
         {
@@ -674,7 +732,7 @@ impl Keeper {
         let free = self.line.is_some() && self.sending.is_none();
         if let Some(parcel) = self.mail.as_mut().and_then(|m| m.next(free)) {
             let offer = Message::Offer { what: parcel.what, id: parcel.id.clone(), json: parcel.json.clone() };
-            self.sending = Some(Sending { parcel, stage: Stage::Offered, since: now });
+            self.sending = Some(Sending { parcel, stage: Leg::Offered, since: now });
             self.send(&offer);
         }
         if self.sending.as_ref().is_some_and(|s| s.since.elapsed() > PATIENCE) {
@@ -847,6 +905,31 @@ impl Keeper {
                 }
                 self.next_look = Instant::now();
             }
+            Event::RestartNow { panes, dir } => {
+                let Some(plan) = self.restart.clone().filter(|p| p.stage == Stage::Wanted) else { return };
+                let plan = Plan { panes, dir, ..plan };
+                match plan.clone().begin(&self.home) {
+                    Ok(()) => {
+                        self.restart = Some(Plan { stage: Stage::Starting, ..plan });
+                        self.shared.board().leave = true;
+                        self.shared.ctx.request_repaint();
+                    }
+                    Err(e) => self.end_restart("failed", |_| format!("The restart couldn't be begun: {e}")),
+                }
+            }
+            Event::Restarted { back } => {
+                if self.restart.as_ref().is_some_and(|p| matches!(p.stage, Stage::Starting | Stage::Opened)) {
+                    let done = self.restart.clone().map(|p| Plan { stage: Stage::Done, ..p });
+                    self.end_restart("passed", |p| format!("Restarted: {back} of {} panes are back, and the two are connected again.", p.panes));
+                    // For the guard, which takes it away.
+                    if let Some(done) = done {
+                        let _ = done.save(&self.home);
+                    }
+                }
+            }
+            Event::StopHelper if self.restart.as_ref().is_some_and(|p| p.stage == Stage::Wanted) => {
+                self.end_restart("passed", |_| "The new version is there, but this PC's user doesn't want the restart now.".into());
+            }
             Event::StopHelper => {
                 if let Some((_, stop)) = &self.helping {
                     stop.store(true, Ordering::Relaxed);
@@ -1015,6 +1098,7 @@ impl Keeper {
         self.line = Some(wire);
         self.misses = 0;
         self.trouble = None;
+        self.broken = None;
         let (number, events, heard) = (self.number, self.events.clone(), self.heard.clone());
         std::thread::spawn(move || {
             if reader.limit(Some(SILENT)).is_err() {
@@ -1074,6 +1158,7 @@ impl Keeper {
 
     fn lost(&mut self, why: &str) {
         self.hang_up();
+        self.broken = Some(Instant::now());
         self.next_call = Instant::now() + LOOK;
         self.say_trouble(format!("The line was cut: {why}"));
     }
@@ -1084,7 +1169,7 @@ impl Keeper {
             Message::Want { what, id } => {
                 if let Some(sending) = self.sending_is(what, &id) {
                     sending.since = Instant::now();
-                    if matches!(sending.stage, Stage::Offered) {
+                    if matches!(sending.stage, Leg::Offered) {
                         self.next_file(0);
                     }
                 }
@@ -1279,9 +1364,9 @@ impl Keeper {
             index += 1;
         }
         sending.stage = match sending.parcel.items.get(index) {
-            None => Stage::Sent,
+            None => Leg::Sent,
             Some(item) => match File::open(mail.file(&sending.parcel, &item.path)) {
-                Ok(file) => Stage::Streaming { index, file, left: item.size },
+                Ok(file) => Leg::Streaming { index, file, left: item.size },
                 Err(e) => {
                     let why = format!("{}: {e}", item.path);
                     return self.lost(&why);
@@ -1293,7 +1378,7 @@ impl Keeper {
     /// Send the next piece, if something is on its way.
     fn stream(&mut self) {
         let (Some(line), Some(sending)) = (&mut self.line, &mut self.sending) else { return };
-        let Stage::Streaming { index, file, left } = &mut sending.stage else { return };
+        let Leg::Streaming { index, file, left } = &mut sending.stage else { return };
         let mut piece = vec![0; CHUNK.min(usize::try_from(*left).unwrap_or(CHUNK))];
         let result = file.read_exact(&mut piece).and_then(|()| line.data(&piece));
         *left -= piece.len() as u64;

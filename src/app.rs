@@ -44,6 +44,8 @@ const I_LOCK: &str = "\u{f033e}";
 
 /// Panes of the other PC get numbers of their own here, far above ours.
 const GUEST: PaneId = 1 << 40;
+/// Nobody has touched the window and no agent has worked for so long: then it may be restarted for an update.
+const CALM: Duration = Duration::from_secs(20);
 /// The other PC gets a pane's changes at most this often.
 const EVERY: Duration = Duration::from_millis(100);
 
@@ -132,6 +134,11 @@ pub struct App {
     config: Config,
     /// Folder given on the command line: used by this window without changing the default.
     start_dir: Option<PathBuf>,
+    /// The last workspace is to be opened by itself, or was, and when.
+    reopen: Option<Option<Instant>>,
+    /// Since when nobody has worked in this window.
+    calm_since: Instant,
+    next_restart_look: Instant,
     saved: Config,
     next_save: Instant,
     fonts: Fonts,
@@ -175,7 +182,8 @@ struct Demo {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, dir: Option<PathBuf>) -> Result<Self, String> {
+    /// `reopen`: a restart after an update, which goes on with the last workspace.
+    pub fn new(cc: &eframe::CreationContext<'_>, dir: Option<PathBuf>, reopen: bool) -> Result<Self, String> {
         let (mut config, warning) = Config::load();
         let saved = config.clone();
         config.directory = config.directory.filter(|d| d.is_dir()).or_else(std::env::home_dir);
@@ -200,6 +208,9 @@ impl App {
         Ok(Self {
             config,
             start_dir: dir,
+            reopen: reopen.then_some(None),
+            calm_since: Instant::now(),
+            next_restart_look: Instant::now(),
             saved,
             next_save: Instant::now(),
             fonts,
@@ -1642,6 +1653,51 @@ impl App {
         ctx.request_repaint_after(SHOWN);
     }
 
+    /// A restart for an update: close when nobody works here, and open everything again afterwards.
+    fn restart(&mut self, ctx: &egui::Context) {
+        match self.reopen {
+            None => {}
+            Some(None) => {
+                self.restore_workspace(ctx);
+                self.reopen = Some(Some(Instant::now()));
+            }
+            Some(Some(since)) => {
+                let connected = matches!(self.together.link().state(), State::Connected { .. });
+                if connected && since.elapsed() > Duration::from_secs(4) {
+                    let back = self.panes.values().filter(|p| p.status() != Status::Exited).count();
+                    self.together.link().restarted(back);
+                    self.reopen = None;
+                }
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+        if self.together.link().leave() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.together.link().restart().is_none() {
+            return;
+        }
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.calm_since = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if self.next_restart_look > Instant::now() {
+            return;
+        }
+        self.next_restart_look = Instant::now() + Duration::from_secs(1);
+        let works = |p: &Pane| {
+            let shell = p.spec.kind == Kind::Shell && p.session.as_ref().ok().and_then(|s| s.pid).is_some_and(crate::restart::runs_something);
+            p.status() == Status::Working || shell && p.status() != Status::Exited
+        };
+        if self.panes.values().any(works) {
+            self.calm_since = Instant::now();
+        }
+        if self.calm_since.elapsed() > CALM {
+            self.save_if_changed();
+            self.together.link().restart_now(self.panes.len(), self.start_dir.clone());
+        }
+    }
+
     fn save_if_changed(&mut self) {
         if let (Some(tree), false) = (self.own_layout(), self.panes.is_empty()) {
             let panes = self.panes.values().map(|p| p.spec.clone()).collect();
@@ -1688,6 +1744,7 @@ impl eframe::App for App {
             let _ = call.reply.send(reply);
         }
         self.share(ctx);
+        self.restart(ctx);
         let window_focused = ctx.input(|i| i.focused);
         let mut alert = false;
         for (id, pane) in &mut self.panes {

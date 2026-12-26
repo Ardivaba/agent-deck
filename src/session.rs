@@ -112,6 +112,8 @@ pub struct Session {
     pub term: Arc<FairMutex<Term<Listener>>>,
     /// None: a pane on another PC, which is only looked at.
     pty: Option<EventLoopSender>,
+    /// The number of the pane's program.
+    pub pid: Option<u32>,
     /// Reads what comes from there.
     incoming: Processor,
     shared: Arc<Mutex<Shared>>,
@@ -158,6 +160,10 @@ impl Session {
         let options = pty_options(spec, config, start, server).map_err(|e| e.to_string())?;
         let pty = tty::new(&options, size, spec.id)
             .map_err(|e| format!("could not start {}: {e}", spec.kind.label()))?;
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map(|p| p.get());
+        #[cfg(not(windows))]
+        let pid = Some(pty.child().id());
         let term_config = TermConfig { scrolling_history: 20_000, ..Default::default() };
         let dims = Size { cols: size.num_cols.into(), rows: size.num_lines.into() };
         let term = Arc::new(FairMutex::new(Term::new(term_config, &dims, listener.clone())));
@@ -166,7 +172,9 @@ impl Session {
         let sender = event_loop.channel();
         let _ = listener.pty.set(sender.clone());
         event_loop.spawn();
-        Ok(Self::with(term, Some(sender), shared, generation))
+        let mut session = Self::with(term, Some(sender), shared, generation);
+        session.pid = pid;
+        Ok(session)
     }
 
     fn with(term: Arc<FairMutex<Term<Listener>>>, pty: Option<EventLoopSender>, shared: Arc<Mutex<Shared>>, generation: u64) -> Self {
@@ -174,6 +182,7 @@ impl Session {
         Self {
             term,
             pty,
+            pid: None,
             incoming: Processor::new(),
             shared,
             generation,

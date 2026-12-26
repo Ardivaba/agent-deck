@@ -128,12 +128,14 @@ pub struct Outcome {
     pub answers: Value,
     /// A folder whose files go back.
     pub out: Option<PathBuf>,
+    /// Agent Deck itself has a new version now, so its window has to be started again.
+    pub restart: bool,
 }
 
 impl Outcome {
     pub fn new(state: &'static str, said: impl Into<String>) -> Self {
         let said = said.into();
-        Self { state, tried: said.clone(), said, not_tried: "nothing".into(), numbers: Value::Null, answers: Value::Null, out: None }
+        Self { state, tried: said.clone(), said, not_tried: "nothing".into(), numbers: Value::Null, answers: Value::Null, out: None, restart: false }
     }
 }
 
@@ -278,6 +280,8 @@ impl Allowed {
         }
         let mut o = Outcome::new(if good { "passed" } else { "failed" }, plain(&lines.join("; "), 300, false));
         o.tried = plain(&lines.join("\n"), 4000, true);
+        let own = |name: &String| self.folders.get(name).is_some_and(|p| crate::detach::root().is_some_and(|r| r == p));
+        o.restart = names.iter().any(own) && crate::detach::is_behind();
         o
     }
 }
@@ -324,11 +328,15 @@ pub fn files_of(out: &Path) -> Vec<(PathBuf, Item)> {
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
                 folders.push((entry.path(), name));
-            } else if kind.is_file() && let Ok(size) = entry.metadata().map(|m| m.len()) {
-                if size <= room && found.len() < 150 && super::parcel::check_file(&name, size).is_ok() && let Ok(sha256) = hash(&entry.path()) {
-                    room -= size;
-                    found.push((entry.path(), Item { path: name, size, sha256 }));
-                }
+            } else if kind.is_file()
+                && let Ok(size) = entry.metadata().map(|m| m.len())
+                && size <= room
+                && found.len() < 150
+                && super::parcel::check_file(&name, size).is_ok()
+                && let Ok(sha256) = hash(&entry.path())
+            {
+                room -= size;
+                found.push((entry.path(), Item { path: name, size, sha256 }));
             }
         }
     }

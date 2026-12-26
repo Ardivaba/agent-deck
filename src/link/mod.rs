@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, SyncSender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum State {
@@ -58,6 +58,9 @@ struct Board {
     folder: Option<PathBuf>,
     jobs: Vec<Job>,
     helper: Helper,
+    restart: bool,
+    leave: bool,
+    broken: Option<Instant>,
     /// What this PC shows, and which of it the other one has open, each with its round.
     mine: Vec<Card>,
     watched: Vec<(u64, u32)>,
@@ -229,6 +232,31 @@ impl Link {
 
     pub fn set_updates_by_itself(&self, on: bool) {
         self.order(Event::UpdatesByThemselves(on));
+    }
+
+    /// Agent Deck has got a new version and wants to start again; in words for the user. `stop` puts it off.
+    pub fn restart(&self) -> Option<String> {
+        let wanted = self.shared.board().restart;
+        wanted.then(|| "Agent Deck has a new version. It starts again by itself as soon as nobody works here".into())
+    }
+
+    /// Nobody works here: start again, with this many panes to be opened. Then the window has to close (`leave`).
+    pub fn restart_now(&self, panes: usize, dir: Option<PathBuf>) {
+        self.order(Event::RestartNow { panes, dir });
+    }
+
+    pub fn leave(&self) -> bool {
+        self.shared.board().leave
+    }
+
+    /// After such a start: so many panes are back, and the line stands.
+    pub fn restarted(&self, back: usize) {
+        self.order(Event::Restarted { back });
+    }
+
+    /// How long ago the line broke, while it is being called again.
+    pub fn broken(&self) -> Option<Duration> {
+        self.shared.board().broken.map(|t| t.elapsed())
     }
 
     /// Yes or no to something in `Helper::asks`.

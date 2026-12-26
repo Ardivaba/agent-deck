@@ -6,6 +6,34 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Tells the copy which folder it was started from.
+pub const ROOT: &str = "AGENT_DECK_ROOT";
+pub const EXE: &str = if cfg!(windows) { "agent-deck.exe" } else { "agent-deck" };
+
+static STARTED_FROM: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Keep the folder this window was started from, before panes could inherit the variable.
+pub fn remember_root() {
+    let _ = STARTED_FROM.set(std::env::var_os(ROOT).map(PathBuf::from));
+    // SAFETY: called first thing in `main`, before any other thread exists.
+    unsafe { std::env::remove_var(ROOT) };
+}
+
+/// The folder with the repository's executable, if this window was started by it.
+pub fn root() -> Option<&'static Path> {
+    STARTED_FROM.get().and_then(Option::as_deref)
+}
+
+/// The executable there is another version than the one that runs.
+pub fn is_behind() -> bool {
+    let read = |p: PathBuf| std::fs::read(p).ok();
+    let (Some(there), Some(here)) = (root().and_then(|r| read(r.join(EXE))), std::env::current_exe().ok().and_then(read)) else {
+        return false;
+    };
+    there != here
+}
 
 /// Hand over to a cached copy if this is the repository's executable.
 /// Returns true if the copy was started and this process should end.
@@ -18,7 +46,7 @@ pub fn hand_over(args: &[String]) -> bool {
     let cache = PathBuf::from(cache).join("agent-deck").join("run");
     // If anything goes wrong, running in place still works; the file is just locked then.
     cached_copy(&exe, &cache)
-        .and_then(|copy| std::process::Command::new(copy).args(args).spawn())
+        .and_then(|copy| std::process::Command::new(copy).args(args).env(ROOT, exe.parent().unwrap_or(Path::new(""))).spawn())
         .is_ok()
 }
 

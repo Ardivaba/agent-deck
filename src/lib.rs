@@ -9,6 +9,7 @@ mod layout;
 pub mod link;
 mod mirror;
 mod resume;
+pub mod restart;
 mod session;
 mod theme;
 mod together;
