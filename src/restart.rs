@@ -215,6 +215,15 @@ mod system {
     pub fn agent_runs_something(pid: u32) -> bool {
         let all = programs();
         let Some(first) = begun(pid) else { return false };
+        let below = below_in(&all, pid);
+        let own = ["conhost.exe", "openconsole.exe", "agent-deck.exe", "deckctl.exe"];
+        let named = |p: u32| all.iter().any(|(q, _, name)| *q == p && own.contains(&name.as_str()));
+        // (test builds don't want to wait)
+        let settled = if cfg!(debug_assertions) && std::env::var_os("AGENT_DECK_HASTE").is_some() { 3 } else { 60 };
+        below.iter().any(|p| !named(*p) && begun(*p).is_some_and(|t| t > first + settled * 10_000_000))
+    }
+
+    fn below_in(all: &[(u32, u32, String)], pid: u32) -> Vec<u32> {
         let mut below = vec![pid];
         let mut at = 0;
         while at < below.len() {
@@ -222,9 +231,13 @@ mod system {
             below.extend(all.iter().filter(|(p, up, _)| *up == parent && *p != parent && !below.contains(p)).map(|(p, ..)| *p).collect::<Vec<_>>());
             at += 1;
         }
-        let own = ["conhost.exe", "openconsole.exe", "agent-deck.exe", "deckctl.exe"];
-        let named = |p: u32| all.iter().any(|(q, _, name)| *q == p && own.contains(&name.as_str()));
-        below[1..].iter().any(|p| !named(*p) && begun(*p).is_some_and(|t| t > first + 60 * 10_000_000))
+        below.remove(0);
+        below
+    }
+
+    /// All programs a program has started, and they, as far as their parents are still there.
+    pub fn below(pid: u32) -> Vec<u32> {
+        below_in(&programs(), pid)
     }
 
     pub fn runs_something(pid: u32) -> bool {
@@ -256,5 +269,7 @@ mod system {
 }
 
 /// Does a shell with this number run a program just now?
+#[cfg(windows)]
+pub use system::below;
 pub use system::{agent_runs_something, runs_something};
 use system::{alive, end};

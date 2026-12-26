@@ -14,5 +14,6 @@ mod resume;
 pub mod restart;
 mod session;
 mod theme;
+mod tied;
 mod together;
 mod view;

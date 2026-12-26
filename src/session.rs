@@ -117,6 +117,8 @@ pub struct Session {
     pty: Option<EventLoopSender>,
     /// The number of the pane's program.
     pub pid: Option<u32>,
+    /// A helper's: what it started, to end with it.
+    tied: Option<crate::tied::Tied>,
     /// Reads what comes from there.
     incoming: Processor,
     shared: Arc<Mutex<Shared>>,
@@ -177,6 +179,7 @@ impl Session {
         event_loop.spawn();
         let mut session = Self::with(term, Some(sender), shared, generation);
         session.pid = pid;
+        session.tied = pid.filter(|_| spec.helper.is_some()).and_then(crate::tied::Tied::to);
         Ok(session)
     }
 
@@ -186,6 +189,7 @@ impl Session {
             term,
             pty,
             pid: None,
+            tied: None,
             incoming: Processor::new(),
             shared,
             generation,
@@ -395,6 +399,15 @@ fn resize_term<T: EventListener>(term: &mut Term<T>, cols: usize, rows: usize) {
         grid.scroll_up(&(Line(0)..Line(rows as i32)), pulled);
         grid.cursor.point.line -= pulled;
         grid.saved_cursor.point.line = (grid.saved_cursor.point.line - pulled).max(Line(0));
+    }
+}
+
+impl Session {
+    /// End a helper's program and everything it has started. What stands in its pane stays to be read.
+    pub fn end_all(&self) {
+        if let Some(tied) = &self.tied {
+            tied.end();
+        }
     }
 }
 

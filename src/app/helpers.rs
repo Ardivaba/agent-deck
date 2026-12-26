@@ -13,8 +13,11 @@ fn after(time: Duration) -> Duration {
 
 /// A helper that hasn't taken its job after this time is started for it once more.
 const AGAIN: Duration = Duration::from_secs(600);
-/// One that has taken a job and then does nothing for so long is free again; its job is answered as unclear.
+/// One that has taken a job and then does nothing for so long is free again; its job is answered as unclear, and what
+/// it has started ends. While a program of its own still runs, it waits for that, three times as long at most.
 const STANDS: Duration = Duration::from_secs(3600);
+/// One whose Claude has ended with the job in its hands.
+const GONE: Duration = Duration::from_secs(60);
 /// Shown in a helper's pane until the first one's folder is trusted.
 const WAITS: &str = "Starts when you have said in the first helper that you trust the folder";
 /// Shown until this window has the link. In a second window beside the one that has it, it stays so.
@@ -168,10 +171,25 @@ impl App {
             let state = helper.job.as_deref().and_then(job).map(|j| j.state.as_str());
             let done = match state {
                 Some("waiting") => stands > after(AGAIN),
-                Some("taken") if stands > after(STANDS) => {
-                    let why = "The helper took it and then stood still for an hour without an answer";
-                    self.together.link().unanswered(helper.job.as_deref().unwrap_or(""), why);
+                Some("taken") if own == Status::Exited && stands > after(GONE) => {
+                    self.together.link().unanswered(helper.job.as_deref().unwrap_or(""), "The helper's Claude ended before it had answered");
+                    if let Ok(session) = &pane.session {
+                        session.end_all();
+                    }
                     true
+                }
+                Some("taken") if stands > after(STANDS) => {
+                    let session = pane.session.as_ref().ok();
+                    let runs = session.and_then(|s| s.pid).is_some_and(crate::restart::agent_runs_something);
+                    let over = !runs || stands > 3 * after(STANDS);
+                    if over {
+                        let why = if runs { "The helper waited three hours for something it had started; it was ended" } else { "The helper took it and then stood still for an hour without an answer" };
+                        self.together.link().unanswered(helper.job.as_deref().unwrap_or(""), why);
+                        if let Some(session) = session {
+                            session.end_all();
+                        }
+                    }
+                    over
                 }
                 Some("taken") => false,
                 _ => true,

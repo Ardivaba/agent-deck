@@ -127,7 +127,8 @@ of those words, and come back whenever it is opened. No tool and no message can 
 When a job waits, a free helper's Claude is started afresh in its pane, with these words as its first ones. That is the only thing Agent
 Deck ever says to an agent, and it never types into a pane: of the job, only its number goes in. While no job waits, a helper
 costs nothing. A job whose title begins with `[Helper 2]` is for that one if it is free, else for
-any other that is; `[only Helper 2]` waits for it. Others are for the first that is free, urgent ones (`now`) before the rest. A
+any other that is; `[only Helper 2]` waits for it. Others are for the first that is free, urgent ones (`now`) before the rest.
+What a helper starts ends with it, also what runs in the background; one that waits for such a program is left alone for up to three hours. A
 helper is never started with leave to do anything without asking, whatever your settings say.
 
 ### The mailbox
