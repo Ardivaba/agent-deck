@@ -1,0 +1,29 @@
+[package]
+name = "agent-deck"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A tiling terminal for running many AI agents side by side"
+default-run = "agent-deck"
+
+[dependencies]
+alacritty_terminal = "0.26"
+arboard = "3.7.0"
+eframe = { version = "0.38", features = ["persistence"] }
+fontdb = "0.24.0"
+getrandom = "0.4.4"
+open = "5.4.5"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+# Backtraces only: much faster to link than full debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lints.clippy]
+too_many_arguments = "allow"
