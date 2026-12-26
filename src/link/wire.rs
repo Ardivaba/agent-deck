@@ -92,6 +92,8 @@ pub enum Message {
     Kept { name: String },
     Hello { name: String },
     Here,
+    /// This side hangs up on purpose, and why.
+    Bye { why: String },
     /// A job or a result waits. `json` is its whole description, with the list of files.
     Offer { what: What, id: String, json: String },
     /// Answers to an offer: send its files; it came before; it was refused; it has arrived whole.

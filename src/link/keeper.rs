@@ -1,6 +1,7 @@
 //! The keeper: the one thread that holds the line, the pairing and the files.
 
 use super::helper::{Ask, Folder, Helper, Outcome, Running, Test, Wish};
+use super::log::Log;
 use super::mailbox::{Answer, Mailbox, now};
 use super::parcel::{Arriving, Parcel, hex, is_name};
 use super::settings::{Paired, Settings, write_whole};
@@ -350,6 +351,13 @@ pub struct Keeper {
     can: Value,
     /// An update of Agent Deck itself, until its job is answered.
     restart: Option<Plan>,
+    log: Log,
+    /// When the line came up, when something was last heard on it, and the longest silence.
+    since: Instant,
+    last_heard: Instant,
+    silence: Duration,
+    /// Why the other side has hung up, if it said so.
+    goodbye: Option<String>,
     broken: Option<Instant>,
     next_look: Instant,
     trouble: Option<String>,
@@ -358,6 +366,7 @@ pub struct Keeper {
 impl Keeper {
     pub fn new(home: PathBuf, place: Place, shared: Arc<Shared>, events: Sender<Event>) -> Self {
         let now = Instant::now();
+        let log = Log::new(home.join("link.log"));
         Self {
             home,
             place,
@@ -385,6 +394,11 @@ impl Keeper {
             helping: None,
             can: Value::Null,
             restart: None,
+            log,
+            since: now,
+            last_heard: now,
+            silence: Duration::ZERO,
+            goodbye: None,
             broken: None,
             next_look: now,
             trouble: None,
@@ -402,6 +416,8 @@ impl Keeper {
             };
             while let Some(event) = next {
                 if matches!(event, Event::Quit) {
+                    self.bye("Agent Deck was closed there");
+                    self.log.add("Agent Deck closed");
                     return;
                 }
                 self.handle(event);
@@ -458,7 +474,9 @@ impl Keeper {
     }
 
     fn say_trouble(&mut self, why: impl Into<String>) {
-        self.trouble = Some(why.into());
+        let why = why.into();
+        self.log.add(&why);
+        self.trouble = Some(why);
     }
 
     fn save(&mut self) {
@@ -478,6 +496,7 @@ impl Keeper {
                 let (settings, broken) = Settings::load(&self.home);
                 self.settings = settings;
                 self.trouble = broken;
+                self.log.add(&format!("Agent Deck {} opened", env!("CARGO_PKG_VERSION")));
                 self.set_up();
                 let unsent = std::fs::read_to_string(self.home.join("mailbox/unsent.json")).unwrap_or_default();
                 self.shared.board().unsent = serde_json::from_str(&unsent).unwrap_or_default();
@@ -587,6 +606,7 @@ impl Keeper {
         let Some(plan) = self.restart.take() else { return };
         let mut o = Outcome::new(state, words(&plan));
         o.tried = format!("{}\n{}", plan.tried, o.said);
+        self.log.add(&o.said);
         self.helped_without(&plan.id, &o);
         if state == "failed" {
             self.say_trouble(o.said);
@@ -623,6 +643,7 @@ impl Keeper {
             Wish::Test(name) => allowed.tests.iter().find(|t| t.name == *name).map_or(1, |t| t.minutes),
             Wish::Update(names) => 5 * names.len() as u32,
         };
+        self.log.add(&format!("the helper begins {id}: {}", wish.words()));
         self.helping = Some((Running { id: id.clone(), what: wish.words(), since: Instant::now(), minutes }, stop.clone()));
         let events = self.events.clone();
         std::thread::spawn(move || {
@@ -632,6 +653,7 @@ impl Keeper {
 
     fn helped(&mut self, id: &str, outcome: &Outcome) {
         self.helping = None;
+        self.log.add(&format!("the helper is done with {id}: {}", outcome.state));
         if let (true, Some(root)) = (outcome.restart, crate::detach::root()) {
             // The answer comes after the restart.
             let plan = Plan {
@@ -771,6 +793,10 @@ impl Keeper {
         }
         match event {
             Event::On(on) => {
+                self.log.add(if on { "switched on" } else { "switched off" });
+                if !on {
+                    self.bye("the link was switched off there");
+                }
                 self.settings.on = on;
                 self.trouble = None;
                 self.save();
@@ -812,6 +838,8 @@ impl Keeper {
                 self.next_look = Instant::now();
             }
             Event::Forget => {
+                self.log.add("the other PC was forgotten");
+                self.bye("this PC was forgotten there");
                 self.settings.other = None;
                 // Whoever is paired next begins with nothing that runs by itself.
                 (self.settings.helper.tests_by_itself, self.settings.helper.updates_by_itself) = (false, false);
@@ -910,6 +938,8 @@ impl Keeper {
                 let plan = Plan { panes, dir, ..plan };
                 match plan.clone().begin(&self.home) {
                     Ok(()) => {
+                        self.log.add("restarts for an update");
+                        self.bye("Agent Deck restarts there for an update");
                         self.restart = Some(Plan { stage: Stage::Starting, ..plan });
                         self.shared.board().leave = true;
                         self.shared.ctx.request_repaint();
@@ -968,6 +998,7 @@ impl Keeper {
                     return;
                 }
                 self.hang_up();
+                self.log.add(&format!("paired with {}", paired.name));
                 self.settings.other = Some(paired);
                 self.settings.on = true;
                 self.trouble = None;
@@ -989,14 +1020,20 @@ impl Keeper {
                     self.say_trouble(why);
                 }
             }
-            Event::Heard(number, heard) if number == self.number && self.line.is_some() => match heard {
-                Ok(Frame::Message(message)) => self.hear(message),
-                Ok(Frame::Data(bytes)) => {
-                    self.heard.fetch_sub(bytes.len(), Ordering::Relaxed);
-                    self.data(&bytes);
+            Event::Heard(number, heard) if number == self.number && self.line.is_some() => {
+                if heard.is_ok() {
+                    self.silence = self.silence.max(self.last_heard.elapsed());
+                    self.last_heard = Instant::now();
                 }
-                Err(why) => self.lost(&why),
-            },
+                match heard {
+                    Ok(Frame::Message(message)) => self.hear(message),
+                    Ok(Frame::Data(bytes)) => {
+                        self.heard.fetch_sub(bytes.len(), Ordering::Relaxed);
+                        self.data(&bytes);
+                    }
+                    Err(why) => self.lost(&why),
+                }
+            }
             Event::Heard(_, Ok(Frame::Data(bytes))) => {
                 self.heard.fetch_sub(bytes.len(), Ordering::Relaxed);
             }
@@ -1092,6 +1129,14 @@ impl Keeper {
         }
     }
 
+    /// Hang up on purpose, and say why.
+    fn bye(&mut self, why: &str) {
+        if self.line.is_some() {
+            self.goodbye = Some("hung up here".into());
+            self.send(&Message::Bye { why: why.into() });
+        }
+    }
+
     fn line_up(&mut self, wire: Wire, mut reader: Reader) {
         self.hang_up();
         self.number += 1;
@@ -1099,6 +1144,11 @@ impl Keeper {
         self.misses = 0;
         self.trouble = None;
         self.broken = None;
+        self.goodbye = None;
+        let now = Instant::now();
+        (self.since, self.last_heard, self.silence) = (now, now, Duration::ZERO);
+        let who = self.settings.other.as_ref().map(|o| (o.name.clone(), o.address.is_some())).unwrap_or_default();
+        self.log.add(&format!("connected with {}{}", who.0, if who.1 { ", which was called" } else { ", which called" }));
         let (number, events, heard) = (self.number, self.events.clone(), self.heard.clone());
         std::thread::spawn(move || {
             if reader.limit(Some(SILENT)).is_err() {
@@ -1157,10 +1207,25 @@ impl Keeper {
     }
 
     fn lost(&mut self, why: &str) {
+        let stood = self.since.elapsed().as_secs();
+        self.log.add(&format!(
+            "line lost after {}:{:02}:{:02}: {}. Last heard {:.1} s before, longest silence {:.1} s",
+            stood / 3600,
+            stood / 60 % 60,
+            stood % 60,
+            self.goodbye.as_deref().unwrap_or(why),
+            self.last_heard.elapsed().as_secs_f32(),
+            self.silence.as_secs_f32(),
+        ));
         self.hang_up();
+        // Said goodbye: nothing is wrong, and it won't be back in a moment.
+        if self.goodbye.take().is_some() {
+            self.next_call = Instant::now() + LOOK;
+            return;
+        }
         self.broken = Some(Instant::now());
         self.next_call = Instant::now() + LOOK;
-        self.say_trouble(format!("The line was cut: {why}"));
+        self.trouble = Some(format!("The line was cut: {why}"));
     }
 
     fn hear(&mut self, message: Message) {
@@ -1228,6 +1293,7 @@ impl Keeper {
                     self.say_trouble(format!("What you said wasn't taken: {}", plain(&why, 200, false)));
                 }
             }
+            Message::Bye { why } => self.goodbye = Some(plain(&why, 100, false)),
             Message::Can { tests, folders } if !self.takes_jobs() => {
                 let names = |list: Vec<String>| list.iter().take(50).map(|n| plain(n, 60, false)).collect::<Vec<_>>();
                 self.can = serde_json::json!({"tests": names(tests), "folders": names(folders)});

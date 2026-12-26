@@ -241,6 +241,18 @@ fn pairs_talks_and_carries_a_job_there_and_back() {
     wait("the end", || one.state() == State::Off && matches!(two.state(), State::Waiting { .. }));
     std::thread::sleep(Duration::from_millis(300));
     assert!(!connected(&two));
+    // Each side has written down what became of the line, and nothing of what went over it.
+    let log = |pc: &str| std::fs::read_to_string(room.at(pc).join("link.log")).unwrap();
+    for part in ["paired with one", "connected with one, which was called", "line lost after 0:00:", "this PC was forgotten there. Last heard"] {
+        assert!(log("two").contains(part), "{part}: {}", log("two"));
+    }
+    assert!(log("one").contains("connected with two, which called") && log("one").contains("the other PC was forgotten"));
+    for secret in ["Greetings", "And from one", "Does it hold", a.key.as_str(), "127.0.0.1"] {
+        assert!(!log("one").contains(secret) && !log("two").contains(secret), "{secret}");
+    }
+    drop(one);
+    drop(two);
+    assert!(log("two").trim_end().ends_with("Agent Deck closed"));
 }
 
 #[test]
@@ -344,6 +356,12 @@ fn a_line_that_is_cut_anywhere_loses_and_doubles_nothing() {
     wait("the word", || two.unsent().is_empty());
     let said = room.json("talk/said.json");
     assert_eq!(said["said"].as_array().unwrap().len(), 1, "said once");
+    // Closed on purpose isn't a break: no trouble, and no word that it'll be back in a moment.
+    assert!(std::fs::read_to_string(room.at("two/link.log")).unwrap().contains("line lost"));
+    drop(one);
+    wait("the end of the line", || !connected(&two));
+    assert!(two.broken().is_none());
+    assert!(std::fs::read_to_string(room.at("two/link.log")).unwrap().contains("Agent Deck was closed there"));
 }
 
 fn next_answer(reader: &mut Reader) -> Message {

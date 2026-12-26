@@ -8,6 +8,7 @@
 
 pub mod helper;
 mod keeper;
+mod log;
 pub mod mailbox;
 pub mod parcel;
 pub mod settings;
@@ -27,7 +28,7 @@ use keeper::{Event, Keeper, Place};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Sender, SyncSender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,8 @@ impl Shared {
 pub struct Link {
     shared: Arc<Shared>,
     orders: Sender<Event>,
+    /// Ends when the keeper has.
+    ended: Receiver<()>,
 }
 
 impl Link {
@@ -99,8 +102,12 @@ impl Link {
         let shared = Arc::new(Shared { board: Mutex::default(), waiting: AtomicUsize::new(0), ctx });
         let (orders, events) = channel();
         let keeper = Keeper::new(home, Place { loopback }, shared.clone(), orders.clone());
-        std::thread::spawn(move || keeper.run(events));
-        Self { shared, orders }
+        let (alive, ended) = channel();
+        std::thread::spawn(move || {
+            keeper.run(events);
+            drop(alive);
+        });
+        Self { shared, orders, ended }
     }
 
     fn order(&self, event: Event) {
@@ -327,5 +334,7 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.order(Event::Quit);
+        // It says goodbye to the other side; the program may end right after this.
+        let _ = self.ended.recv_timeout(Duration::from_millis(700));
     }
 }
