@@ -6,6 +6,7 @@ mod fonts;
 mod ghost;
 mod input;
 mod layout;
+pub mod link;
 mod resume;
 mod session;
 mod theme;

@@ -1,0 +1,1053 @@
+//! The keeper: the one thread that holds the line, the pairing and the files.
+
+use super::mailbox::{Answer, Mailbox, now};
+use super::parcel::{Arriving, Parcel, hex, is_name};
+use super::settings::{Paired, Settings, write_whole};
+use super::talk;
+use super::wire::{self, CHUNK, Frame, Message, Purpose, Reader, Screen, Spoken, What, Wire};
+use super::{Shared, State};
+use std::fs::File;
+use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CODE_LIVES: Duration = Duration::from_secs(120);
+const TRIES: u8 = 3;
+/// Letters that can't be taken for one another.
+const LETTERS: &[u8; 23] = b"abcdefghjkmnpqrstuvwxyz";
+/// A sign of life goes out this often, and a line without any for so long is dead.
+const SIGN: Duration = Duration::from_secs(5);
+const SILENT: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(120);
+const SCREENS: usize = 8 << 20;
+const OTHER_WINDOW: &str = "Another window of Agent Deck on this PC has the link";
+
+pub enum Event {
+    On(bool),
+    Name(String),
+    ShowCode,
+    EnterCode(String),
+    Cancel,
+    Forget,
+    Say(String),
+    Seen,
+    Folder(Option<PathBuf>),
+    Panes,
+    Watch,
+    Screen(Screen, u32),
+    Quit,
+    /// From the threads that knock and answer.
+    WrongTry,
+    Trouble(String),
+    Paired(Paired),
+    PairingFailed(String),
+    Line(Wire, Reader),
+    Missed(String),
+    Heard(u64, Result<Frame, String>),
+}
+
+/// Where the line may run: between Tailscale addresses, or within one PC to try it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub loopback: bool,
+}
+
+impl Place {
+    pub fn from_env() -> Self {
+        Self { loopback: std::env::var_os("AGENT_DECK_LINK_LOOPBACK").is_some() }
+    }
+
+    fn allows(self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) if self.loopback => ip.is_loopback(),
+            // 100.64.0.0/10, which Tailscale gives its addresses from.
+            IpAddr::V4(ip) => ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64,
+            IpAddr::V6(_) => false,
+        }
+    }
+
+    /// This PC's own address in the tailnet. Asks the routing table; nothing is sent.
+    fn own(self) -> Result<Ipv4Addr, String> {
+        if self.loopback {
+            return Ok(Ipv4Addr::LOCALHOST);
+        }
+        let route = || {
+            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+            socket.connect((Ipv4Addr::new(100, 100, 100, 100), 53))?;
+            socket.local_addr()
+        };
+        match route().map(|a| a.ip()) {
+            Ok(IpAddr::V4(ip)) if self.allows(IpAddr::V4(ip)) => Ok(ip),
+            _ => Err("Tailscale isn't running on this PC".into()),
+        }
+    }
+}
+
+struct Code {
+    line: String,
+    salt: [u8; 16],
+    secret: [u8; 32],
+    until: Instant,
+    tries: u8,
+}
+
+/// What callers are checked against.
+#[derive(Default)]
+struct Gate {
+    name: String,
+    code: Option<Code>,
+    key: Option<[u8; 32]>,
+}
+
+impl Gate {
+    fn code(&mut self) -> Option<&mut Code> {
+        self.code.as_mut().filter(|c| c.tries > 0 && c.until > Instant::now())
+    }
+}
+
+type SharedGate = Arc<Mutex<Gate>>;
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).expect("the system gives random numbers");
+    bytes
+}
+
+fn key_from(text: &str) -> Option<[u8; 32]> {
+    let digit = |i| text.get(i..i + 2).and_then(|d| u8::from_str_radix(d, 16).ok());
+    if text.len() != 64 {
+        return None;
+    }
+    let mut key = [0; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = digit(2 * i)?;
+    }
+    Some(key)
+}
+
+/// No other program can take the same port beside this one, not even by asking Windows to share it.
+fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn setsockopt(socket: usize, level: i32, name: i32, value: *const i32, len: i32) -> i32;
+        }
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_EXCLUSIVEADDRUSE: i32 = !4;
+        // SAFETY: the socket is open, and the value is one i32 that lives for the whole call.
+        if unsafe { setsockopt(socket.as_raw_socket() as usize, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &1, 4) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(8)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// The listening side's open door. Closed when dropped.
+struct Door(Arc<AtomicBool>);
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Door {
+    fn open(address: SocketAddr, place: Place, gate: SharedGate, events: Sender<Event>) -> io::Result<Self> {
+        let listener = listen(address)?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        std::thread::spawn(move || {
+            let busy = Arc::new(AtomicUsize::new(0));
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, from)) if place.allows(from.ip()) && busy.load(Ordering::Relaxed) < 4 => {
+                        let (gate, events, busy) = (gate.clone(), events.clone(), busy.clone());
+                        busy.fetch_add(1, Ordering::Relaxed);
+                        std::thread::spawn(move || {
+                            answer(stream, &gate, &events);
+                            busy.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
+        Ok(Self(closed))
+    }
+}
+
+fn lock(gate: &SharedGate) -> std::sync::MutexGuard<'_, Gate> {
+    gate.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn answer(stream: TcpStream, gate: &SharedGate, events: &Sender<Event>) {
+    let salt = lock(gate).code().map(|c| c.salt);
+    let mut asked = Purpose::Line;
+    let result = wire::answer(stream, salt.unwrap_or_else(random), salt.is_some(), |purpose| {
+        asked = purpose;
+        let mut gate = lock(gate);
+        match purpose {
+            Purpose::Line => gate.key,
+            // Counted before it is known whether it's right, so that many at once don't get more tries.
+            Purpose::Pair => gate.code().map(|c| {
+                c.tries -= 1;
+                c.secret
+            }),
+        }
+    });
+    let event = match result {
+        Ok((Purpose::Line, wire, reader)) => Event::Line(wire, reader),
+        Ok((Purpose::Pair, wire, reader)) => match give_key(gate, wire, reader) {
+            Ok(paired) => Event::Paired(paired),
+            Err(e) => Event::Trouble(format!("Pairing didn't finish: {e}")),
+        },
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match asked {
+            Purpose::Pair => Event::WrongTry,
+            Purpose::Line => Event::Trouble("A PC called whose key isn't known here. If it is yours, pair the two again".into()),
+        },
+        Err(e) if e.kind() == io::ErrorKind::Other => Event::Trouble(format!("Somebody called, but {e}")),
+        // Hung up, or said nothing.
+        Err(_) => return,
+    };
+    let _ = events.send(event);
+}
+
+/// The caller knew the code. It is used up now, and a long key takes its place.
+fn give_key(gate: &SharedGate, mut wire: Wire, mut reader: Reader) -> io::Result<Paired> {
+    let name = {
+        let mut gate = lock(gate);
+        gate.code.take().ok_or_else(|| io::Error::other("the code was used up"))?;
+        gate.name.clone()
+    };
+    let key = hex(&random::<32>());
+    wire.send(&Message::Key { key: key.clone(), name: name.clone() })?;
+    reader.limit(Some(Duration::from_secs(10)))?;
+    match reader.next()? {
+        Frame::Message(Message::Kept { name: theirs }) if is_name(&theirs) && theirs != name => {
+            Ok(Paired { name: theirs, key, address: None })
+        }
+        _ => Err(io::Error::other("the other side didn't answer as expected")),
+    }
+}
+
+/// Split what the other PC shows into its address and the letters of the code.
+fn split_code(line: &str, port: u16) -> Result<(SocketAddr, String), String> {
+    let hint = "Type the whole line the other PC shows: address and code, such as 100.64.0.1 abcde-fghjk";
+    let (address, code) = line.trim().split_once(char::is_whitespace).ok_or(hint)?;
+    let address = address.parse().or_else(|_| address.parse().map(|ip| SocketAddr::new(ip, port))).map_err(|_| hint)?;
+    let code: String = code.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect();
+    if code.len() == 10 { Ok((address, code)) } else { Err(hint.into()) }
+}
+
+fn connect(address: SocketAddr, place: Place) -> Result<TcpStream, String> {
+    if !place.allows(address.ip()) {
+        return Err(format!("{} isn't a Tailscale address", address.ip()));
+    }
+    TcpStream::connect_timeout(&address, Duration::from_secs(6))
+        .map_err(|_| "The other PC doesn't answer. Is Agent Deck open there, and Tailscale on?".into())
+}
+
+fn pair(line: &str, port: u16, place: Place, name: &str, events: &Sender<Event>) -> Result<(), String> {
+    let (address, code) = split_code(line, port)?;
+    let stream = connect(address, place)?;
+    let words = |e: io::Error| format!("Pairing didn't work: {e}");
+    let (mut wire, mut reader) = wire::call(stream, Purpose::Pair, |salt| wire::stretch(&code, salt)).map_err(words)?;
+    reader.limit(Some(Duration::from_secs(10))).map_err(words)?;
+    match reader.next().map_err(words)? {
+        Frame::Message(Message::Key { name: theirs, .. }) if theirs == name => {
+            Err(format!("Both PCs are called {name}. Give one of them another name first"))
+        }
+        Frame::Message(Message::Key { key, name: theirs }) if is_name(&theirs) && key_from(&key).is_some() => {
+            wire.send(&Message::Kept { name: name.into() }).map_err(words)?;
+            let _ = events.send(Event::Paired(Paired { name: theirs, key, address: Some(address.to_string()) }));
+            // Until the other side has read it and hangs up.
+            let _ = reader.next();
+            Ok(())
+        }
+        _ => Err("Pairing didn't work: the other side didn't answer as expected".into()),
+    }
+}
+
+fn call(paired: &Paired, place: Place) -> Result<(Wire, Reader), String> {
+    let address = paired.address.as_deref().and_then(|a| a.parse().ok()).ok_or("The other PC's address is unreadable")?;
+    let key = key_from(&paired.key).ok_or("The key is unreadable: pair the two again")?;
+    let stream = connect(address, place)?;
+    wire::call(stream, Purpose::Line, |_| key).map_err(|e| format!("No line: {e}"))
+}
+
+enum Stage {
+    Offered,
+    Streaming { index: usize, file: File, left: u64 },
+    Sent,
+}
+
+struct Sending {
+    parcel: Parcel,
+    stage: Stage,
+    since: Instant,
+}
+
+pub struct Keeper {
+    home: PathBuf,
+    place: Place,
+    shared: Arc<Shared>,
+    events: Sender<Event>,
+    settings: Settings,
+    /// Held by the one window that has the link.
+    lock: Option<File>,
+    gate: SharedGate,
+    door: Option<Door>,
+    /// A code was typed here and is being tried.
+    pairing: bool,
+    calling: bool,
+    next_call: Instant,
+    misses: u32,
+    line: Option<Wire>,
+    number: u64,
+    /// Bytes that have arrived and wait for the keeper.
+    heard: Arc<AtomicUsize>,
+    last_sent: Instant,
+    mail: Option<Mailbox>,
+    sending: Option<Sending>,
+    arriving: Option<Arriving>,
+    files: Option<talk::Files>,
+    round: u32,
+    next_look: Instant,
+    trouble: Option<String>,
+}
+
+impl Keeper {
+    pub fn new(home: PathBuf, place: Place, shared: Arc<Shared>, events: Sender<Event>) -> Self {
+        let now = Instant::now();
+        Self {
+            home,
+            place,
+            shared,
+            events,
+            settings: Settings::default(),
+            lock: None,
+            gate: Arc::default(),
+            door: None,
+            pairing: false,
+            calling: false,
+            next_call: now,
+            misses: 0,
+            line: None,
+            number: 0,
+            heard: Arc::default(),
+            last_sent: now,
+            mail: None,
+            sending: None,
+            arriving: None,
+            files: None,
+            round: 0,
+            next_look: now,
+            trouble: None,
+        }
+    }
+
+    pub fn run(mut self, events: Receiver<Event>) {
+        loop {
+            self.tick();
+            let busy = matches!(self.sending, Some(Sending { stage: Stage::Streaming { .. }, .. }));
+            let mut next = match events.recv_timeout(Duration::from_millis(if busy { 0 } else { 100 })) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            while let Some(event) = next {
+                if matches!(event, Event::Quit) {
+                    return;
+                }
+                self.handle(event);
+                next = events.try_recv().ok();
+            }
+            self.stream();
+            self.publish();
+        }
+    }
+
+    // ---- What the window sees --------------------------------------------------------------
+
+    fn state(&self) -> State {
+        if let Some(code) = lock(&self.gate).code() {
+            return State::Showing { code: code.line.clone(), until: code.until, tries: code.tries };
+        }
+        match &self.settings.other {
+            _ if self.pairing => State::Calling,
+            Some(other) if self.settings.on => {
+                let name = other.name.clone();
+                if self.line.is_some() { State::Connected { name } } else { State::Waiting { name } }
+            }
+            _ => State::Off,
+        }
+    }
+
+    fn publish(&self) {
+        let state = self.state();
+        let mut board = self.shared.board();
+        let mut changed = false;
+        macro_rules! put {
+            ($field:ident, $value:expr) => {
+                let value = $value;
+                if board.$field != value {
+                    board.$field = value;
+                    changed = true;
+                }
+            };
+        }
+        put!(state, state);
+        put!(on, self.settings.on);
+        put!(name, self.settings.name.clone());
+        put!(paired, self.settings.other.is_some());
+        put!(folder, self.settings.talk_folder.clone());
+        put!(trouble, self.trouble.clone());
+        put!(jobs, self.mail.as_ref().map(Mailbox::list).unwrap_or_default());
+        drop(board);
+        if changed {
+            self.shared.ctx.request_repaint();
+        }
+    }
+
+    fn say_trouble(&mut self, why: impl Into<String>) {
+        self.trouble = Some(why.into());
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.settings.save(&self.home) {
+            self.say_trouble(format!("link.json can't be written: {e}"));
+        }
+    }
+
+    // ---- Once a second ---------------------------------------------------------------------
+
+    fn take_lock(&mut self) {
+        let root = self.home.join("mailbox");
+        let file = std::fs::create_dir_all(&root).and_then(|()| File::options().create(true).append(true).open(root.join("lock")));
+        match file {
+            Ok(file) if file.try_lock().is_ok() => {
+                self.lock = Some(file);
+                let (settings, broken) = Settings::load(&self.home);
+                self.settings = settings;
+                self.trouble = broken;
+                self.set_up();
+                let unsent = std::fs::read_to_string(self.home.join("mailbox/unsent.json")).unwrap_or_default();
+                self.shared.board().unsent = serde_json::from_str(&unsent).unwrap_or_default();
+            }
+            Ok(_) => self.trouble = Some(OTHER_WINDOW.into()),
+            Err(e) => self.say_trouble(format!("The mailbox can't be opened: {e}")),
+        }
+    }
+
+    /// Make everything fit the settings.
+    fn set_up(&mut self) {
+        let other = self.settings.other.clone();
+        {
+            let mut gate = lock(&self.gate);
+            gate.name.clone_from(&self.settings.name);
+            gate.key = other.as_ref().filter(|o| self.settings.on && o.address.is_none()).and_then(|o| key_from(&o.key));
+        }
+        self.mail = None;
+        if let Some(other) = &other {
+            match Mailbox::new(self.home.join("mailbox"), &self.settings.name, &other.name, other.address.is_none()) {
+                Ok(mail) => self.mail = Some(mail),
+                Err(e) => self.say_trouble(format!("The mailbox can't be opened: {e}")),
+            }
+        }
+        let folder = self.settings.talk_folder.clone().filter(|_| self.keeps_talk());
+        if self.files.as_ref().map(|f| f.folder().to_path_buf()) != folder {
+            self.files = folder.map(talk::Files::new);
+            self.shared.board().talk.clear();
+        }
+    }
+
+    /// The conversation lies here, or would: not on the PC that calls the other one.
+    fn keeps_talk(&self) -> bool {
+        self.settings.other.as_ref().is_none_or(|o| o.address.is_none())
+    }
+
+    fn tick(&mut self) {
+        if self.line.is_some() && self.last_sent.elapsed() > SIGN {
+            self.send(&Message::Here);
+        }
+        let now = Instant::now();
+        if now < self.next_look {
+            return;
+        }
+        self.next_look = now + Duration::from_secs(1);
+        if self.lock.is_none() {
+            self.take_lock();
+            if self.lock.is_none() {
+                return;
+            }
+        }
+        let shown = {
+            let mut gate = lock(&self.gate);
+            let shown = gate.code().is_some();
+            if !shown && gate.code.take().is_some_and(|c| c.tries > 0) {
+                drop(gate);
+                self.say_trouble("The code has run out. Show a new one");
+            }
+            shown
+        };
+        let listens = self.settings.on && self.settings.other.as_ref().is_some_and(|o| o.address.is_none());
+        if !(shown || listens) {
+            self.door = None;
+        } else if self.door.is_none() {
+            self.open_door();
+        }
+        let calls = self.settings.other.as_ref().filter(|o| self.settings.on && o.address.is_some());
+        if let Some(other) = calls.filter(|_| self.line.is_none() && !self.calling && now >= self.next_call) {
+            self.calling = true;
+            let (other, place, events) = (other.clone(), self.place, self.events.clone());
+            std::thread::spawn(move || {
+                let _ = events.send(match call(&other, place) {
+                    Ok((wire, reader)) => Event::Line(wire, reader),
+                    Err(why) => Event::Missed(why),
+                });
+            });
+        }
+        if let Some(lines) = self.files.as_mut().and_then(talk::Files::news) {
+            self.new_talk(lines);
+        }
+        let free = self.line.is_some() && self.sending.is_none();
+        if let Some(parcel) = self.mail.as_mut().and_then(|m| m.next(free)) {
+            let offer = Message::Offer { what: parcel.what, id: parcel.id.clone(), json: parcel.json.clone() };
+            self.sending = Some(Sending { parcel, stage: Stage::Offered, since: now });
+            self.send(&offer);
+        }
+        if self.sending.as_ref().is_some_and(|s| s.since.elapsed() > PATIENCE) {
+            self.lost("the other side didn't answer");
+        }
+    }
+
+    fn open_door(&mut self) -> bool {
+        let opened = self.place.own().and_then(|ip| {
+            let address = SocketAddr::from((ip, self.settings.port));
+            Door::open(address, self.place, self.gate.clone(), self.events.clone())
+                .map_err(|e| format!("Port {} on this PC can't be used: {e}", self.settings.port))
+        });
+        match opened {
+            Ok(door) => self.door = Some(door),
+            Err(why) => self.say_trouble(why),
+        }
+        self.door.is_some()
+    }
+
+    // ---- Orders and news -------------------------------------------------------------------
+
+    fn handle(&mut self, event: Event) {
+        if self.lock.is_none() {
+            // Not this window's business; a screen's bytes still have to be counted off.
+            if let Event::Screen(s, _) = event {
+                self.shared.waiting.fetch_sub(s.text.len(), Ordering::Relaxed);
+            }
+            return;
+        }
+        match event {
+            Event::On(on) => {
+                self.settings.on = on;
+                self.trouble = None;
+                self.save();
+                self.set_up();
+                if !on {
+                    self.hang_up();
+                    lock(&self.gate).code = None;
+                }
+                (self.next_look, self.next_call) = (Instant::now(), Instant::now());
+            }
+            Event::Name(name) if self.settings.other.is_none() && is_name(&name) => {
+                self.settings.name = name;
+                self.save();
+                self.set_up();
+            }
+            Event::Name(_) => {}
+            Event::ShowCode => self.show_code(),
+            Event::EnterCode(line) => {
+                self.trouble = None;
+                if self.settings.name.is_empty() {
+                    return self.say_trouble("Give this PC a name first");
+                }
+                if self.settings.other.is_some() {
+                    return self.say_trouble("Forget the other PC first");
+                }
+                self.pairing = true;
+                let (port, place, name) = (self.settings.port, self.place, self.settings.name.clone());
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    if let Err(why) = pair(&line, port, place, &name, &events) {
+                        let _ = events.send(Event::PairingFailed(why));
+                    }
+                });
+            }
+            Event::Cancel => {
+                lock(&self.gate).code = None;
+                self.pairing = false;
+                self.trouble = None;
+                self.next_look = Instant::now();
+            }
+            Event::Forget => {
+                self.settings.other = None;
+                self.trouble = None;
+                self.save();
+                self.hang_up();
+                self.set_up();
+                self.next_look = Instant::now();
+            }
+            Event::Say(text) => self.say(&text),
+            Event::Seen => {
+                let mut board = self.shared.board();
+                board.unseen = 0;
+                let last = board.talk.iter().rfind(|l| !l.person).map(|l| l.id.clone());
+                drop(board);
+                if self.settings.talk_seen != last {
+                    self.settings.talk_seen = last;
+                    self.save();
+                }
+            }
+            Event::Folder(folder) => {
+                self.settings.talk_folder = folder;
+                self.save();
+                self.set_up();
+                self.next_look = Instant::now();
+            }
+            Event::Panes => {
+                let panes = self.shared.board().mine.clone();
+                self.send(&Message::Panes { panes });
+            }
+            Event::Watch => {
+                let panes = self.shared.board().watch.clone();
+                self.send(&Message::Watch { panes });
+            }
+            Event::Screen(screen, round) => {
+                self.shared.waiting.fetch_sub(screen.text.len(), Ordering::Relaxed);
+                // Asked again, as in the meantime it may have been closed, hidden or begun anew.
+                let board = self.shared.board();
+                let wanted = board.watched.contains(&(screen.pane, round)) && board.mine.iter().any(|c| c.id == screen.pane);
+                drop(board);
+                if wanted && screen.text.len() <= wire::MAX_MESSAGE / 2 {
+                    self.send(&Message::Screen(screen));
+                }
+            }
+            Event::WrongTry => {
+                let mut gate = lock(&self.gate);
+                let why = match gate.code().map(|c| c.tries) {
+                    Some(left) => format!("Somebody typed a wrong code. {left} more {}", if left == 1 { "try" } else { "tries" }),
+                    None => {
+                        gate.code = None;
+                        "Three wrong codes: this one is void now. Show a new one".into()
+                    }
+                };
+                drop(gate);
+                self.say_trouble(why);
+            }
+            Event::Trouble(why) => self.say_trouble(why),
+            Event::PairingFailed(why) => {
+                if self.pairing {
+                    self.pairing = false;
+                    self.say_trouble(why);
+                }
+            }
+            Event::Paired(paired) => {
+                // Cancelled in the meantime: then the key is thrown away.
+                if paired.address.is_some() && !std::mem::take(&mut self.pairing) {
+                    return;
+                }
+                self.hang_up();
+                self.settings.other = Some(paired);
+                self.settings.on = true;
+                self.trouble = None;
+                self.save();
+                self.set_up();
+                (self.next_look, self.next_call) = (Instant::now(), Instant::now());
+            }
+            Event::Line(wire, reader) => {
+                self.calling = false;
+                if self.settings.on && self.settings.other.is_some() {
+                    self.line_up(wire, reader);
+                }
+            }
+            Event::Missed(why) => {
+                self.calling = false;
+                self.misses = (self.misses + 1).min(4);
+                self.next_call = Instant::now() + Duration::from_secs(1 << self.misses);
+                if self.settings.on && self.settings.other.is_some() {
+                    self.say_trouble(why);
+                }
+            }
+            Event::Heard(number, heard) if number == self.number && self.line.is_some() => match heard {
+                Ok(Frame::Message(message)) => self.hear(message),
+                Ok(Frame::Data(bytes)) => {
+                    self.heard.fetch_sub(bytes.len(), Ordering::Relaxed);
+                    self.data(&bytes);
+                }
+                Err(why) => self.lost(&why),
+            },
+            Event::Heard(_, Ok(Frame::Data(bytes))) => {
+                self.heard.fetch_sub(bytes.len(), Ordering::Relaxed);
+            }
+            Event::Heard(..) | Event::Quit => {}
+        }
+    }
+
+    fn show_code(&mut self) {
+        self.trouble = None;
+        if self.settings.name.is_empty() {
+            return self.say_trouble("Give this PC a name first");
+        }
+        if self.settings.other.is_some() {
+            return self.say_trouble("Forget the other PC first");
+        }
+        if self.door.is_none() && !self.open_door() {
+            return;
+        }
+        let Ok(ip) = self.place.own() else { return };
+        let mut code = String::new();
+        while code.len() < 10 {
+            // Bytes that would make some letters likelier are thrown away.
+            let [b] = random::<1>();
+            if b < 230 {
+                code.push(LETTERS[usize::from(b % 23)].into());
+            }
+        }
+        let salt = random();
+        let port = if self.settings.port == super::settings::PORT { String::new() } else { format!(":{}", self.settings.port) };
+        let line = format!("{ip}{port} {}-{}", &code[..5], &code[5..]);
+        let secret = wire::stretch(&code, &salt);
+        lock(&self.gate).code = Some(Code { line, salt, secret, until: Instant::now() + CODE_LIVES, tries: TRIES });
+    }
+
+    // ---- The conversation ------------------------------------------------------------------
+
+    fn say(&mut self, text: &str) {
+        if self.keeps_talk() && self.files.is_none() {
+            return self.say_trouble("Choose the folder of the conversation first");
+        }
+        for text in talk::pieces(text) {
+            let id = format!("said-{}", hex(&random::<8>()));
+            let line = Spoken { id, from: self.settings.name.clone(), text, time: now(), person: true };
+            if let Some(files) = &self.files {
+                if let Err(why) = files.add(&line) {
+                    self.say_trouble(why);
+                }
+                self.next_look = Instant::now();
+            } else {
+                let message = Message::Say { id: line.id.clone(), text: line.text.clone() };
+                self.shared.board().unsent.push(line);
+                self.keep_unsent();
+                self.send(&message);
+            }
+        }
+    }
+
+    /// What is typed while the line is down goes later, also after a restart.
+    fn keep_unsent(&self) {
+        let unsent = self.shared.board().unsent.clone();
+        if let Ok(text) = serde_json::to_string_pretty(&unsent) {
+            let _ = write_whole(&self.home.join("mailbox/unsent.json"), &text);
+        }
+        self.shared.ctx.request_repaint();
+    }
+
+    /// The conversation as it is now. The other PC gets what is new to it.
+    fn new_talk(&mut self, lines: Vec<Spoken>) {
+        let mut board = self.shared.board();
+        let first = board.talk.is_empty();
+        let fresh: Vec<Spoken> = lines.iter().filter(|l| !board.talk.iter().any(|o| o.id == l.id)).cloned().collect();
+        board.talk = lines;
+        if first && self.settings.talk_seen.is_none() {
+            // Shown for the first time: what was said before counts as known.
+            self.settings.talk_seen = board.talk.iter().rfind(|l| !l.person).map(|l| l.id.clone());
+        }
+        let seen = board.talk.iter().rposition(|l| Some(&l.id) == self.settings.talk_seen.as_ref());
+        board.unseen = board.talk.iter().skip(seen.map_or(0, |i| i + 1)).filter(|l| !l.person).count();
+        drop(board);
+        self.shared.ctx.request_repaint();
+        if self.files.is_some() && !fresh.is_empty() {
+            self.send(&Message::Talk { whole: first, lines: fresh });
+        }
+    }
+
+    // ---- The line --------------------------------------------------------------------------
+
+    fn send(&mut self, message: &Message) {
+        let Some(line) = &mut self.line else { return };
+        self.last_sent = Instant::now();
+        if let Err(e) = line.send(message) {
+            self.lost(&e.to_string());
+        }
+    }
+
+    fn line_up(&mut self, wire: Wire, mut reader: Reader) {
+        self.hang_up();
+        self.number += 1;
+        self.line = Some(wire);
+        self.misses = 0;
+        self.trouble = None;
+        let (number, events, heard) = (self.number, self.events.clone(), self.heard.clone());
+        std::thread::spawn(move || {
+            if reader.limit(Some(SILENT)).is_err() {
+                return;
+            }
+            loop {
+                let frame = reader.next().map_err(|e| match e.kind() {
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "nothing was heard for a while".into(),
+                    io::ErrorKind::UnexpectedEof => "the other side hung up".into(),
+                    _ => e.to_string(),
+                });
+                if let Ok(Frame::Data(bytes)) = &frame {
+                    heard.fetch_add(bytes.len(), Ordering::Relaxed);
+                    // The disk is slower than the line: wait for it, not in memory.
+                    while heard.load(Ordering::Relaxed) > 16 << 20 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                let end = frame.is_err();
+                if events.send(Event::Heard(number, frame)).is_err() || end {
+                    return;
+                }
+            }
+        });
+        let (mine, watch, talk, unsent) = {
+            let board = self.shared.board();
+            (board.mine.clone(), board.watch.clone(), board.talk.clone(), board.unsent.clone())
+        };
+        self.send(&Message::Hello { name: self.settings.name.clone() });
+        self.send(&Message::Panes { panes: mine });
+        self.send(&Message::Watch { panes: watch });
+        if self.files.is_some() {
+            self.send(&Message::Talk { whole: true, lines: talk });
+        } else {
+            for line in unsent {
+                self.send(&Message::Say { id: line.id, text: line.text });
+            }
+        }
+        self.next_look = Instant::now();
+    }
+
+    fn hang_up(&mut self) {
+        self.line = None;
+        self.sending = None;
+        if let Some(arriving) = self.arriving.take() {
+            arriving.give_up();
+        }
+        let mut board = self.shared.board();
+        board.theirs.clear();
+        board.watched.clear();
+        board.screens.clear();
+        drop(board);
+        self.shared.ctx.request_repaint();
+    }
+
+    fn lost(&mut self, why: &str) {
+        self.hang_up();
+        self.next_call = Instant::now() + Duration::from_secs(1);
+        self.say_trouble(format!("The line was cut: {why}"));
+    }
+
+    fn hear(&mut self, message: Message) {
+        match message {
+            Message::Offer { what, id, json } => self.offered(what, id, json),
+            Message::Want { what, id } => {
+                if let Some(sending) = self.sending_is(what, &id) {
+                    sending.since = Instant::now();
+                    if matches!(sending.stage, Stage::Offered) {
+                        self.next_file(0);
+                    }
+                }
+            }
+            Message::Have { what, id } | Message::Got { what, id } => {
+                if self.sending_is(what, &id).is_some() && let (Some(s), Some(mail)) = (self.sending.take(), &mut self.mail) {
+                    mail.delivered(&s.parcel);
+                    self.next_look = Instant::now();
+                }
+            }
+            Message::Refused { what, id, why } => {
+                if self.sending_is(what, &id).is_some() && let (Some(s), Some(mail)) = (self.sending.take(), &mut self.mail) {
+                    mail.refused(what, &s.parcel.id, &why.chars().take(300).collect::<String>());
+                    self.next_look = Instant::now();
+                }
+            }
+            Message::Talk { whole, lines } if !self.keeps_talk() => {
+                let mut all = if whole { Vec::new() } else { self.shared.board().talk.clone() };
+                all.extend(lines);
+                let extra = all.len().saturating_sub(300);
+                all.drain(..extra);
+                self.new_talk(all);
+            }
+            Message::Say { id, text } => {
+                let from = self.settings.other.as_ref().map(|o| o.name.clone()).unwrap_or_default();
+                let fits = talk::is_id(&id) && !text.trim().is_empty() && text.len() <= talk::LONGEST;
+                let why = match &self.files {
+                    None => Some("there is no conversation on the other PC yet".into()),
+                    Some(_) if !fits => Some("the line has the wrong form".into()),
+                    // Who said it is what the key says, and when is this PC's clock.
+                    Some(files) => files.add(&Spoken { id: id.clone(), from, text, time: now(), person: true }).err(),
+                };
+                self.send(&Message::Said { id, why });
+                self.next_look = Instant::now();
+            }
+            Message::Said { id, why } => {
+                self.shared.board().unsent.retain(|l| l.id != id);
+                self.keep_unsent();
+                if let Some(why) = why {
+                    self.say_trouble(format!("What you said wasn't taken: {why}"));
+                }
+            }
+            Message::Panes { mut panes } => {
+                panes.truncate(200);
+                self.shared.board().theirs = panes;
+                self.shared.ctx.request_repaint();
+            }
+            Message::Watch { panes } => {
+                let mut board = self.shared.board();
+                let mut watched = Vec::new();
+                for card in &board.mine {
+                    if panes.contains(&card.id) {
+                        let round = board.watched.iter().find(|(id, _)| *id == card.id).map(|(_, round)| *round);
+                        watched.push((card.id, round.unwrap_or_else(|| {
+                            self.round += 1;
+                            self.round
+                        })));
+                    }
+                }
+                board.watched = watched;
+                drop(board);
+                self.shared.ctx.request_repaint();
+            }
+            Message::Screen(screen) => self.screen(screen),
+            Message::Talk { .. } | Message::Hello { .. } | Message::Here | Message::Key { .. } | Message::Kept { .. } | Message::Unknown => {}
+        }
+    }
+
+    fn screen(&mut self, screen: Screen) {
+        let mut board = self.shared.board();
+        let sane = (2..=1000).contains(&screen.cols) && (1..=1000).contains(&screen.rows);
+        if !sane || !board.watch.contains(&screen.pane) {
+            return;
+        }
+        let full = board.screens.iter().map(|s| s.text.len()).sum::<usize>() > SCREENS;
+        if full {
+            board.screens.clear();
+        } else {
+            board.screens.push_back(screen);
+        }
+        let watch = board.watch.clone();
+        drop(board);
+        self.shared.ctx.request_repaint();
+        if full {
+            // This window doesn't keep up. Begin again with whole screens.
+            self.send(&Message::Watch { panes: Vec::new() });
+            self.send(&Message::Watch { panes: watch });
+        }
+    }
+
+    // ---- Jobs and results ------------------------------------------------------------------
+
+    fn sending_is(&mut self, what: What, id: &str) -> Option<&mut Sending> {
+        self.sending.as_mut().filter(|s| s.parcel.what == what && s.parcel.id == id)
+    }
+
+    fn offered(&mut self, what: What, id: String, json: String) {
+        if let Some(old) = self.arriving.take() {
+            old.give_up();
+        }
+        let Some(mail) = &self.mail else { return };
+        let answer = match mail.offered(what, &id, json) {
+            Answer::Have => Message::Have { what, id },
+            Answer::Refuse(why) => Message::Refused { what, id, why },
+            Answer::Take(parcel) => match Arriving::begin(parcel, &mail.inbox()) {
+                Ok(arriving) => {
+                    let whole = arriving.whole();
+                    self.arriving = Some(arriving);
+                    if whole {
+                        return self.arrived();
+                    }
+                    Message::Want { what, id }
+                }
+                Err(e) => Message::Refused { what, id, why: e.to_string() },
+            },
+        };
+        self.send(&answer);
+    }
+
+    /// A piece of a file. Pieces of something that was refused halfway come to nothing.
+    fn data(&mut self, bytes: &[u8]) {
+        let Some(arriving) = &mut self.arriving else { return };
+        match arriving.take(bytes) {
+            Ok(()) if arriving.whole() => self.arrived(),
+            Ok(()) => {}
+            Err(e) => self.refuse_arriving(&e.to_string()),
+        }
+    }
+
+    fn refuse_arriving(&mut self, why: &str) {
+        if let Some(arriving) = self.arriving.take() {
+            let (what, id) = (arriving.parcel.what, arriving.parcel.id.clone());
+            arriving.give_up();
+            self.send(&Message::Refused { what, id, why: why.into() });
+        }
+    }
+
+    fn arrived(&mut self) {
+        let (Some(arriving), Some(mail)) = (self.arriving.take(), &mut self.mail) else { return };
+        let (what, id) = (arriving.parcel.what, arriving.parcel.id.clone());
+        let answer = match arriving.finish() {
+            Ok(parcel) => {
+                mail.arrived(&parcel);
+                Message::Got { what, id }
+            }
+            Err(e) => Message::Refused { what, id, why: format!("it couldn't be stored: {e}") },
+        };
+        self.send(&answer);
+    }
+
+    /// Go on with the file at `index`, or with the next one that isn't empty.
+    fn next_file(&mut self, mut index: usize) {
+        let (Some(sending), Some(mail)) = (&mut self.sending, &self.mail) else { return };
+        while sending.parcel.items.get(index).is_some_and(|i| i.size == 0) {
+            index += 1;
+        }
+        sending.stage = match sending.parcel.items.get(index) {
+            None => Stage::Sent,
+            Some(item) => match File::open(mail.file(&sending.parcel, &item.path)) {
+                Ok(file) => Stage::Streaming { index, file, left: item.size },
+                Err(e) => {
+                    let why = format!("{}: {e}", item.path);
+                    return self.lost(&why);
+                }
+            },
+        };
+    }
+
+    /// Send the next piece, if something is on its way.
+    fn stream(&mut self) {
+        let (Some(line), Some(sending)) = (&mut self.line, &mut self.sending) else { return };
+        let Stage::Streaming { index, file, left } = &mut sending.stage else { return };
+        let mut piece = vec![0; CHUNK.min(usize::try_from(*left).unwrap_or(CHUNK))];
+        let result = file.read_exact(&mut piece).and_then(|()| line.data(&piece));
+        *left -= piece.len() as u64;
+        let (index, done) = (*index, *left == 0);
+        sending.since = Instant::now();
+        self.last_sent = sending.since;
+        match result {
+            Err(e) => self.lost(&e.to_string()),
+            Ok(()) if done => self.next_file(index + 1),
+            Ok(()) => {}
+        }
+    }
+}
