@@ -891,6 +891,21 @@ impl App {
     fn picture(&mut self, ctx: &egui::Context) {
         let Some(demo) = &mut self.demo else { return };
         demo.demo.step(&mut self.together);
+        if demo.demo.what == "panes" {
+            if self.panes.is_empty() {
+                for (name, color) in [("ui", "orange"), ("levels", "blue"), ("bank", "green")] {
+                    let id = self.open(Kind::Shell, self.directory(), None, ctx);
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        (p.spec.name, p.spec.color, p.spec.private) = (name.into(), Some(color.into()), name == "bank");
+                    }
+                }
+                self.config.show_terminals = true;
+            }
+            if self.guests.is_empty() && self.together.link().theirs().len() == 3 {
+                self.open_guest(1, ctx);
+            }
+        }
+        let Some(demo) = &mut self.demo else { return };
         ctx.request_repaint_after(Duration::from_millis(100));
         let Some(path) = std::env::var_os("AGENT_DECK_PICTURE") else { return };
         if demo.started.elapsed() > Duration::from_secs(7) && !demo.asked {

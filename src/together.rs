@@ -371,6 +371,8 @@ pub struct Demo {
     pub what: String,
     friend: Option<Link>,
     entered: bool,
+    /// The round of the made-up screen that was sent last.
+    shown: Option<u32>,
 }
 
 #[cfg(debug_assertions)]
@@ -399,8 +401,11 @@ impl Demo {
         });
         std::fs::write(talk.join("chat.json"), serde_json::json!({"messages": chat}).to_string()).unwrap();
         std::fs::write(talk.join("said.json"), serde_json::json!({"said": said}).to_string()).unwrap();
+        // A port of its own, so that two tries at the same time don't take each other's.
+        let port = 40_000 + (std::process::id() % 20_000) as u16;
         for pc in ["erki", "ardi"] {
             std::fs::create_dir_all(home.join(pc)).unwrap();
+            std::fs::write(home.join(pc).join("link.json"), serde_json::json!({"port": port}).to_string()).unwrap();
         }
         let link = Link::start_at(ctx.clone(), home.join("erki"), true);
         let friend = Link::start_at(ctx.clone(), home.join("ardi"), true);
@@ -412,11 +417,14 @@ impl Demo {
             link.show_code();
         }
         let mut together = Together::new(link);
-        together.window = what != "talk";
-        Some((Self { what, friend: Some(friend), entered: false }, together))
+        together.window = !matches!(what.as_str(), "talk" | "panes");
+        Some((Self { what, friend: Some(friend), entered: false, shown: None }, together))
     }
 
     pub fn step(&mut self, together: &mut Together) {
+        if let Some(why) = together.link.trouble() {
+            eprintln!("{:?}: {why}", together.link.state());
+        }
         if matches!(self.what.as_str(), "code" | "unpaired") {
             return;
         }
@@ -424,13 +432,28 @@ impl Demo {
             friend.enter_code(&code);
             self.entered = true;
         }
+        if self.what == "panes" && let Some(friend) = &self.friend {
+            use crate::link::{Card, Screen};
+            use crate::theme::Kind;
+            let card = |id, kind, name: &str, color: &str, status: &str, title: &str| Card { id, kind, name: name.into(), color: Some(color.into()), status: status.into(), title: title.into() };
+            friend.set_panes(vec![
+                card(1, Kind::Claude, "Engine", "teal", "working", "Look into the crash on the RTX 4090"),
+                card(2, Kind::Codex, "Icons", "pink", "turn", "35 potions are painted"),
+                card(3, Kind::Shell, "Shell", "yellow", "idle", ""),
+            ]);
+            if let Some(id) = friend.theirs().first().map(|c| c.id) {
+                friend.watch(vec![id]);
+            }
+            for (pane, round) in friend.watched() {
+                if self.shown != Some(round) {
+                    self.shown = Some(round);
+                    let text = "\x1b[0m\x1b[?7l\x1b[2J\x1b[2;3H\x1b[1mEngine\x1b[0m  \x1b[2m~/agpu\x1b[0m\x1b[4;3H\x1b[36m>\x1b[0m why does it lose the device when a room begins?\x1b[6;3H\x1b[32m\u{25cf}\x1b[0m The tables that are written into each program grew from 22 to 38 KB.\x1b[7;5HThe card reads them at run time; ours forgave it, the 4090 didn't.\x1b[9;3H\x1b[32m\u{25cf}\x1b[0m \x1b[1mEdit\x1b[0m(tools/fixed.py)\x1b[10;5H\x1b[2m\u{2514}\x1b[0m \x1b[42;30m + SIM, EACH, ONE = 22.5, 26.5, 3.5 \x1b[0m\x1b[12;3H\x1b[33m\u{273b} Measuring every program\u{2026}\x1b[0m \x1b[2m(48s)\x1b[0m\x1b[14;1H\x1b[2m\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\x1b[0m\x1b[15;3H> \x1b[15;5H\x1b[?25h";
+                    friend.send_screen(Screen { pane, cols: 110, rows: 32, text: text.into() });
+                }
+            }
+        }
         if self.what == "wait" && matches!(together.link.state(), State::Connected { .. }) {
             self.friend = None;
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn friend(&self) -> Option<&Link> {
-        self.friend.as_ref()
     }
 }
