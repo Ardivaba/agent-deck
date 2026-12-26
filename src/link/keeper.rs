@@ -347,6 +347,8 @@ pub struct Keeper {
     /// Jobs for the helper that haven't been begun, and whether the user has said yes to them.
     wishes: Vec<(String, Wish, bool)>,
     helping: Option<(Running, Arc<AtomicBool>)>,
+    /// What the chosen folders propose, looked at once a second.
+    offered: Vec<Test>,
     /// What the helper on the other PC can do.
     can: Value,
     /// An update of Agent Deck itself, until its job is answered.
@@ -392,6 +394,7 @@ impl Keeper {
             words: (WORDS, now),
             wishes: Vec::new(),
             helping: None,
+            offered: Vec::new(),
             can: Value::Null,
             restart: None,
             log,
@@ -545,7 +548,7 @@ impl Keeper {
             here: true,
             folders: allowed.folders.iter().map(|(name, path)| Folder { name: name.clone(), path: path.clone() }).collect(),
             tests: allowed.tests.clone(),
-            offered: allowed.offered(),
+            offered: self.offered.clone(),
             tests_by_itself: allowed.tests_by_itself,
             updates_by_itself: allowed.updates_by_itself,
             asks: asks.collect(),
@@ -752,6 +755,7 @@ impl Keeper {
         if let Some(lines) = self.files.as_mut().and_then(talk::Files::news) {
             self.new_talk(lines);
         }
+        self.offered = if self.takes_jobs() { self.settings.helper.offered() } else { Vec::new() };
         self.help();
         let free = self.line.is_some() && self.sending.is_none();
         if let Some(parcel) = self.mail.as_mut().and_then(|m| m.next(free)) {
