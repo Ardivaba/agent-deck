@@ -94,6 +94,8 @@ pub enum Status {
     Idle,
     /// Finished working or rang the bell since the user last looked.
     Attention,
+    /// A helper without a job: nobody is needed.
+    Free,
     Exited,
 }
 
@@ -103,6 +105,7 @@ impl Status {
             Status::Working => "working",
             Status::Idle => "idle",
             Status::Attention => "needs attention",
+            Status::Free => "free",
             Status::Exited => "exited",
         }
     }

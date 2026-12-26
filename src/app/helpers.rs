@@ -20,6 +20,41 @@ pub(super) const WAITS: &str = "Starts when you have said in the first helper th
 /// Nobody has typed for so long, if the pane is the one in use.
 const HANDS_OFF: Duration = Duration::from_secs(60);
 
+/// One that stands still in the middle of a job for so long needs somebody.
+const CALLS: Duration = Duration::from_secs(6);
+
+/// What it means that a helper isn't working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stands {
+    /// Not known yet, or somebody has seen it.
+    Still,
+    /// It has no job, or has answered it.
+    Free,
+    /// It has stopped before it was done, or asks something.
+    Calls,
+}
+
+impl Stands {
+    fn new(free: bool, attention: bool, since: Duration) -> Self {
+        if free {
+            Self::Free
+        } else if attention && since > CALLS {
+            Self::Calls
+        } else {
+            Self::Still
+        }
+    }
+
+    pub(super) fn status(self, own: Status) -> Status {
+        match (own, self) {
+            (Status::Working | Status::Exited, _) => own,
+            (_, Self::Free) => Status::Free,
+            (_, Self::Calls) => Status::Attention,
+            _ => Status::Idle,
+        }
+    }
+}
+
 /// "Start 4 helpers?"
 pub(super) struct Question {
     wish: Wish,
@@ -82,10 +117,12 @@ impl App {
         let ids: Vec<PaneId> = self.panes.values().filter(|p| p.spec.helper.is_some()).map(|p| p.spec.id).collect();
         let trusted = self.trusted();
         let mut free = Vec::new();
+        let mut calls = false;
         for id in ids {
             let in_use = self.focused == Some(id) && self.calm_since.elapsed() < HANDS_OFF;
             let Some(pane) = self.panes.get_mut(&id) else { continue };
-            let working = pane.status() == Status::Working;
+            let own = pane.session.as_ref().map_or(Status::Exited, Session::status);
+            let working = own == Status::Working;
             if working {
                 pane.stands_since = Instant::now();
             }
@@ -102,10 +139,17 @@ impl App {
                 Some("taken") => false,
                 _ => true,
             };
-            if done && !working && !in_use && trusted.contains(&pane.spec.cwd) {
+            let free_now = done && !working && trusted.contains(&pane.spec.cwd);
+            let now = Stands::new(free_now, own == Status::Attention, stands);
+            calls |= now == Stands::Calls && pane.stands != Stands::Calls;
+            pane.stands = now;
+            if free_now && !in_use {
                 helper.job = None;
                 free.push((helper.number, id));
             }
+        }
+        if calls && !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
         free.sort_unstable();
         let begun: Vec<String> = self.panes.values().filter_map(|p| p.spec.helper.as_ref()?.job.clone()).collect();
@@ -122,6 +166,52 @@ impl App {
                 self.begin_job(id, &job.id, ctx);
             }
         }
+    }
+
+    /// In the toolbar: how many work, and with a click which one does what. Laid out from the right.
+    pub(super) fn helpers_sign(&self, ui: &mut Ui, palette: &Palette, actions: &mut Vec<Action>) {
+        let mut all: Vec<(u8, &Pane)> = self.panes.values().filter_map(|p| Some((p.spec.helper.as_ref()?.number, p))).collect();
+        if all.is_empty() {
+            return;
+        }
+        all.sort_unstable_by_key(|(number, _)| *number);
+        // The first one's folder isn't trusted yet: until then all others wait.
+        let trust = all.iter().any(|(_, p)| p.session.as_ref().is_err_and(|e| e == WAITS));
+        let asks = all.iter().find(|(_, p)| if trust { p.session.is_ok() && p.status() != Status::Free } else { p.status() == Status::Attention });
+        let dim = mix(palette.fg, palette.bg, 0.45);
+        let working = all.iter().filter(|(_, p)| p.status() == Status::Working).count();
+        let (dot, color, text) = match asks {
+            Some((number, _)) => ("●", palette.ansi[11], format!("{} needs you", helpers::name(*number))),
+            None if working > 0 => ("●", palette.ansi[10], format!("{working} of {} helpers at work", all.len())),
+            None => ("○", dim, if all.len() == 1 { "1 helper".into() } else { format!("{} helpers", all.len()) }),
+        };
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&format!("{dot} "), 0.0, egui::TextFormat::simple(FontId::proportional(12.0), color));
+        job.append(&text, 0.0, egui::TextFormat::simple(FontId::proportional(13.0), if color == dim { dim } else { palette.fg }));
+        let sign = ui.add(egui::Button::new(job).frame(false)).on_hover_text("The helpers do the other PC's jobs").on_hover_cursor(CursorIcon::PointingHand);
+        Popup::menu(&sign).show(|ui| {
+            ui.set_width(380.0);
+            let jobs = self.together.link().jobs();
+            for (number, pane) in &all {
+                let (status, color) = status_look(pane.status(), palette);
+                let waits = pane.session.as_ref().is_err_and(|e| e == WAITS);
+                let title = pane.spec.helper.as_ref().and_then(|h| h.job.as_deref()).filter(|_| pane.status() != Status::Free);
+                let title = title.and_then(|id| jobs.iter().find(|j| j.id == id)).map_or("", |j| j.title.as_str());
+                let mut row = egui::text::LayoutJob::default();
+                row.append(&helpers::name(*number), 0.0, egui::TextFormat::simple(FontId::proportional(14.0), palette.fg));
+                row.append(if waits { "○ waits" } else { status }, 10.0, egui::TextFormat::simple(FontId::proportional(12.0), color));
+                row.append(title, 10.0, egui::TextFormat::simple(FontId::proportional(12.0), dim));
+                if ui.add(egui::Button::new(row).truncate().frame_when_inactive(false)).on_hover_text("Show its pane").clicked() {
+                    actions.push(Action::Focus(pane.spec.id));
+                }
+            }
+            let begun = |id: &str| all.iter().any(|(_, p)| p.spec.helper.as_ref().is_some_and(|h| h.job.as_deref() == Some(id)));
+            let wait = jobs.iter().filter(|j| j.state == "waiting" && helpers::meant_for(j) != For::Nobody && !begun(&j.id)).count();
+            if wait > 0 {
+                ui.separator();
+                ui.label(RichText::new(if wait == 1 { "1 job waits for a free helper".into() } else { format!("{wait} jobs wait for a free helper") }).size(12.0).color(dim));
+            }
+        });
     }
 
     /// Start its Claude afresh, with its owner's line as first words.
@@ -191,7 +281,7 @@ impl App {
             } else {
                 self.next_id += 1;
                 let session = Err(WAITS.to_owned());
-                self.panes.insert(id, Pane { spec, session, started: SystemTime::now(), close_armed: None, asks_nobody: false, stands_since: Instant::now() });
+                self.panes.insert(id, Pane { spec, session, started: SystemTime::now(), close_armed: None, asks_nobody: false, stands_since: Instant::now(), stands: Stands::Still });
             }
             new.push(id);
         }
@@ -265,5 +355,26 @@ impl App {
         {
             self.start_helpers(question, ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_helper_calls_only_when_somebody_is_needed() {
+        let long = Duration::from_secs(60);
+        let shown = |free, own, since| Stands::new(free, own == Status::Attention, since).status(own);
+        // Done with its job: free, whether somebody has looked at it or not.
+        assert_eq!(shown(true, Status::Attention, long), Status::Free);
+        assert_eq!(shown(true, Status::Idle, Duration::ZERO), Status::Free);
+        // It stopped in the middle, or asks something: at first it may only take a breath.
+        assert_eq!(shown(false, Status::Attention, Duration::from_secs(1)), Status::Idle);
+        assert_eq!(shown(false, Status::Attention, long), Status::Attention);
+        assert_eq!(shown(false, Status::Idle, long), Status::Idle);
+        // What it does itself comes first.
+        assert_eq!(shown(true, Status::Working, long), Status::Working);
+        assert_eq!(shown(true, Status::Exited, long), Status::Exited);
     }
 }

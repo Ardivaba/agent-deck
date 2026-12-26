@@ -66,13 +66,15 @@ struct Pane {
     close_armed: Option<Instant>,
     /// Its agent was started with leave to do anything without asking.
     asks_nobody: bool,
-    /// For a helper: since when it hasn't been working.
+    /// For a helper: since when it hasn't been working, and what that means.
     stands_since: Instant,
+    stands: helpers::Stands,
 }
 
 impl Pane {
     fn status(&self) -> Status {
         match &self.session {
+            Ok(session) if self.spec.helper.is_some() => self.stands.status(session.status()),
             Ok(session) => session.status(),
             Err(e) if e == helpers::WAITS => Status::Idle,
             Err(_) => Status::Exited,
@@ -329,7 +331,7 @@ impl App {
         let started = SystemTime::now();
         let session = self.spawn(&spec, start, ctx);
         let asks_nobody = session::asks_nobody(&spec, &self.config);
-        self.panes.insert(spec.id, Pane { spec, session, started, close_armed: None, asks_nobody, stands_since: Instant::now() });
+        self.panes.insert(spec.id, Pane { spec, session, started, close_armed: None, asks_nobody, stands_since: Instant::now(), stands: helpers::Stands::Still });
     }
 
     /// Start a pane again where its agent left off.
@@ -931,6 +933,7 @@ impl App {
                 ui.add_space(4.0);
                 let palette = self.config.palette(None);
                 self.together.sign(ui, &palette, &mut self.config.talk);
+                self.helpers_sign(ui, &palette, actions);
                 self.together.restart(ui, &palette);
             });
         });
@@ -1155,6 +1158,7 @@ impl App {
                 let status = match pane.status() {
                     Status::Working => "working",
                     Status::Attention => "turn",
+                    Status::Free => "free",
                     Status::Idle => "idle",
                     Status::Exited => "exited",
                 };
@@ -1434,7 +1438,7 @@ impl App {
                 bar.painter().circle_filled(dot.center(), 3.5, status_color);
                 response.on_hover_text("Working");
             }
-            Status::Attention | Status::Exited => {
+            Status::Attention | Status::Free | Status::Exited => {
                 bar.label(RichText::new(label).size(11.0).color(status_color));
             }
             Status::Idle => {}
@@ -1780,7 +1784,8 @@ impl eframe::App for App {
         let mut alert = self.together.new_question();
         for (id, pane) in &mut self.panes {
             if let Ok(s) = &mut pane.session {
-                alert |= s.tick(window_focused && self.focused == Some(*id), ctx);
+                // (a helper that is done calls nobody; one that needs somebody does it in look_after_helpers)
+                alert |= s.tick(window_focused && self.focused == Some(*id), ctx) && pane.spec.helper.is_none();
             }
         }
         if alert && !window_focused {
@@ -1905,6 +1910,7 @@ fn status_look(status: Status, p: &Palette) -> (&'static str, Color32) {
         Status::Working => ("● working", p.ansi[10]),
         Status::Attention => ("● your turn", p.ansi[11]),
         Status::Idle => ("○ idle", mix(p.fg, p.bg, 0.45)),
+        Status::Free => ("○ free", mix(p.fg, p.bg, 0.45)),
         Status::Exited => ("exited", p.ansi[9]),
     }
 }
@@ -1914,6 +1920,7 @@ fn card_status(card: &Card) -> Status {
     match card.status.as_str() {
         "working" => Status::Working,
         "turn" => Status::Attention,
+        "free" => Status::Free,
         "exited" => Status::Exited,
         _ => Status::Idle,
     }
