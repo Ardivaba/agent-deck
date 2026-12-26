@@ -106,7 +106,7 @@ Click one of theirs to open it in a tile. It is live and view only: nothing you 
 Nothing of yours is shown until you tick "Show my terminals". Then the other one sees everything on them,
 passwords too, if one stands there. Right-click a pane and tick "Private" to leave it out: the other PC then
 doesn't even know there is one, and if somebody was looking, the picture ends at once. An eye on a pane says
-that somebody is looking at it. "Forget" switches showing off again.
+that somebody is looking at it. "Forget" switches showing off again: whoever is connected next begins with nothing shown.
 
 ## Settings
 

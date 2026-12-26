@@ -46,7 +46,7 @@ impl Seen {
             text.push_str(&cursor);
             self.cursor = cursor;
         }
-        (!text.is_empty()).then(|| Screen { pane, cols: cols as u16, rows: rows as u16, text })
+        (!text.is_empty()).then_some(Screen { pane, cols: cols as u16, rows: rows as u16, text })
     }
 }
 

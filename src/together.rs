@@ -31,7 +31,6 @@ pub struct Together {
     forget: Option<Instant>,
     folder: Option<Receiver<Option<PathBuf>>>,
     copied: Option<Instant>,
-    forgotten: bool,
 }
 
 /// "ardi" is written in small letters between the PCs, and shown as a name.
@@ -50,16 +49,11 @@ pub fn theirs(p: &Palette) -> Color32 {
 
 impl Together {
     pub fn new(link: Link) -> Self {
-        Self { link, window: false, name: String::new(), code: String::new(), said: String::new(), wrong: None, forget: None, folder: None, copied: None, forgotten: false }
+        Self { link, window: false, name: String::new(), code: String::new(), said: String::new(), wrong: None, forget: None, folder: None, copied: None }
     }
 
     pub fn link(&self) -> &Link {
         &self.link
-    }
-
-    /// The user has just ended the pairing. Whoever comes next begins with nothing shown.
-    pub fn forgotten(&mut self) -> bool {
-        std::mem::take(&mut self.forgotten)
     }
 
     /// The name of the other one, once there is one.
@@ -162,7 +156,6 @@ impl Together {
         if ui.button(label).on_hover_text("You would need a new code to connect again").clicked() {
             if sure {
                 self.link.forget();
-                self.forgotten = true;
             }
             self.forget = if sure { None } else { Some(Instant::now()) };
         }

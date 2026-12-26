@@ -156,6 +156,8 @@ pub struct App {
     folder_dialog: Option<Receiver<Option<PathBuf>>>,
     together: Together,
     guests: BTreeMap<PaneId, Guest>,
+    /// There is another PC that knows this one.
+    paired: bool,
     /// What the other PC has seen of each pane it looks at: the round, the screen, and when.
     seen: HashMap<PaneId, (u32, Seen, Instant)>,
     #[cfg(debug_assertions)]
@@ -220,6 +222,7 @@ impl App {
             folder_dialog: None,
             together,
             guests: BTreeMap::new(),
+            paired: false,
             seen: HashMap::new(),
             #[cfg(debug_assertions)]
             demo,
@@ -1083,9 +1086,12 @@ impl App {
 
     /// Tell the other PC which panes it may see, send what it looks at, and take what comes from there.
     fn share(&mut self, ctx: &egui::Context) {
-        if self.together.forgotten() {
+        // Whoever is connected next begins with nothing shown, whichever side ended it.
+        let paired = self.together.link().paired();
+        if self.paired && !paired {
             self.config.show_terminals = false;
         }
+        self.paired = paired;
         let state = self.together.link().state();
         let connected = matches!(state, State::Connected { .. });
         if self.together.other().is_none() {
@@ -1241,7 +1247,9 @@ impl App {
         if icon_button(&mut bar, icon, tip).clicked() {
             actions.push(Action::Maximize(id));
         }
-        bar.label(RichText::new(format!("{I_EYE}  {other}'s, view only")).size(12.0).color(mark));
+        // (a narrow tile keeps its name; that one can only look is said by the eye and its color)
+        let whose = if header.width() > 420.0 { format!("{I_EYE}  {other}'s, view only") } else { format!("{I_EYE}  {other}'s") };
+        bar.label(RichText::new(whose).size(12.0).color(mark)).on_hover_text("View only: nothing you do here goes there");
         let space = bar.available_width();
         let name = elided(ui, format!("{}  {}", kind_icon(guest.card.kind), guest.card.name), 13.5, global.fg, space);
         let used = name.size().x + 12.0;
