@@ -14,6 +14,8 @@ pub enum Start {
     Session(String),
     /// Continue whatever was last active in the folder.
     Latest,
+    /// A helper's first words, in a conversation of its own or in a known one.
+    Say(Option<String>, String),
 }
 
 /// Session ids end up on a command line, so nothing but a plain UUID is ever accepted.

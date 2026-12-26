@@ -17,7 +17,7 @@ const KEPT: usize = 1000;
 /// How much may lie in `in` altogether.
 const FULL: u64 = if cfg!(test) { 3 << 20 } else { 2 << 30 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub title: String,
@@ -31,6 +31,9 @@ pub struct Job {
     /// It came from the other PC, else it was given out here.
     #[serde(default)]
     pub theirs: bool,
+    /// For the program that runs the fixed tests, not for an agent.
+    #[serde(default)]
+    pub helper: bool,
 }
 
 pub enum Answer {
@@ -184,6 +187,7 @@ impl Mailbox {
             why: String::new(),
             when: now(),
             theirs,
+            helper: !parcel.value["helper"].is_null(),
         };
         self.jobs.insert(parcel.id.clone(), job);
         self.save();
@@ -209,7 +213,7 @@ impl Mailbox {
 
     pub fn refused(&mut self, what: What, id: &str, why: &str) {
         if what == What::Job && !self.jobs.contains_key(id) {
-            let job = Job { id: id.into(), title: id.into(), by: String::new(), state: String::new(), why: String::new(), when: now(), theirs: false };
+            let job = Job { id: id.into(), title: id.into(), by: String::new(), state: String::new(), why: String::new(), when: now(), theirs: false, helper: false };
             self.jobs.insert(id.into(), job);
         }
         match what {

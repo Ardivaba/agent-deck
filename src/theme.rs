@@ -2,6 +2,7 @@
 
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use eframe::egui::Color32;
+use crate::helpers::Helper;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -258,6 +259,9 @@ pub struct PaneSpec {
     /// The other PC never hears of this pane, not even that there is one.
     #[serde(default)]
     pub private: bool,
+    /// It takes jobs from the other PC. Only the user makes a pane one.
+    #[serde(default)]
+    pub helper: Option<Helper>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

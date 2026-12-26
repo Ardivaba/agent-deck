@@ -117,6 +117,18 @@ to those branches can change what the tests do and have them run on your PC: tur
 number the program ends with decides: 0 is passed. If it writes `answers.json` into `{out}`, with `numbers` and an `answers` list, those go into
 the result. An agent on the other PC asks with `job_send` and `"helper": {"test": "Room 1 for a minute"}` or `{"update": ["agent-deck"]}`.
 
+### Helpers
+
+"Start helpers.bat" in this folder asks Agent Deck to start four helpers: Claude panes that do the other PC's jobs without
+anybody's hand. A window shows first what they will be told (from `helpers.txt`), and that they run in Claude's auto mode, which
+judges itself what is safe instead of asking; nothing starts without your "Start" there, whoever ran the file. They belong to the workspace from then on, each with its own copy
+of those words, and come back whenever it is opened. No tool and no message can make a pane a helper or change its words.
+
+When a job waits, a free helper's Claude is started afresh in its pane, with these words as its first ones. That is the only thing Agent
+Deck ever says to an agent, and it never types into a pane: of the job, only its number goes in. While no job waits, a helper
+costs nothing. A job whose title begins with `[Helper 2]` is for that one, others are for the first that is free. A
+helper is never started with leave to do anything without asking, whatever your settings say.
+
 ### The mailbox
 
 It lies beside the settings: `mailbox/out` for what is to be sent, `mailbox/in` for what has come, `mailbox/sent` for

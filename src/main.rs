@@ -1,10 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use agent_deck::{app, control, detach, restart};
+use agent_deck::{app, control, detach, helpers, restart};
 use eframe::egui;
 use std::path::PathBuf;
 
 fn main() {
+    detach::remember_root();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("mcp") => control::run_mcp(&args[1..]),
@@ -13,6 +14,12 @@ fn main() {
         _ if detach::hand_over(&args) => Ok(()),
         // Open the last workspace at once: a restart after an update.
         Some("--reopen") => run_window(args.get(1).map(PathBuf::from), true),
+        // From `Start helpers.bat`: the window that runs asks, or this one becomes it.
+        Some("--helpers") => match helpers::wish(args.get(1).map_or("", String::as_str)) {
+            Ok(true) => Ok(()),
+            Ok(false) => run_window(None, true),
+            Err(e) => Err(e),
+        },
         dir => run_window(dir.map(PathBuf::from), false),
     };
     if let Err(e) = result {
@@ -22,7 +29,6 @@ fn main() {
 }
 
 fn run_window(dir: Option<PathBuf>, reopen: bool) -> Result<(), String> {
-    detach::remember_root();
     if reopen {
         restart::opened();
     }

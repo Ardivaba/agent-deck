@@ -404,9 +404,11 @@ impl Drop for Session {
 }
 
 /// An agent that asks nobody before it acts. Such a one must not be moved by words from another PC.
-pub fn asks_nobody(kind: Kind, config: &Config) -> bool {
+pub fn asks_nobody(spec: &PaneSpec, config: &Config) -> bool {
     let has = |command: &str, flags: &[&str]| flags.iter().any(|f| command.contains(f));
-    match kind {
+    // A helper is never started like that.
+    match spec.kind {
+        _ if spec.helper.is_some() => false,
         Kind::Shell => false,
         Kind::Claude => {
             config.claude_skip_permissions || has(&config.claude_command, &["--dangerously-skip-permissions", "bypassPermissions"])
@@ -418,7 +420,7 @@ pub fn asks_nobody(kind: Kind, config: &Config) -> bool {
 /// An agent's command line, with the flags that continue its conversation.
 fn agent_command(kind: Kind, config: &Config, start: &Start) -> String {
     let session = match start {
-        Start::Session(id) if is_session_id(id) => Some(id),
+        Start::Session(id) | Start::Say(Some(id), _) if is_session_id(id) => Some(id),
         _ => None,
     };
     match kind {
@@ -458,14 +460,25 @@ fn pty_options(
         env.insert("AGENT_DECK_INSTANCE".into(), instance.display().to_string());
     }
     // Agents get the window controls for this session only; no global config is touched.
-    let agent = agent_command(spec.kind, config, start);
+    let mut config = std::borrow::Cow::Borrowed(config);
+    if let Some(helper) = &spec.helper {
+        let own = config.to_mut();
+        (own.claude_command, own.claude_skip_permissions) = (helper.command(&own.claude_command).map_err(std::io::Error::other)?, false);
+    }
+    let agent = agent_command(spec.kind, &config, start);
+    // Last on the line. What could end the quotes has been taken out of it, see `helpers::tidy`.
+    let words = match start {
+        Start::Say(_, words) if spec.kind == Kind::Claude => format!(" \"{}\"", crate::helpers::tidy(words)),
+        _ => String::new(),
+    };
     let command = match (spec.kind, server) {
         (Kind::Shell, _) | (_, None) => agent,
         (Kind::Claude, Some(server)) => {
-            let allowed = HARMLESS_TOOLS.map(|t| format!("mcp__agent-deck__{t}")).join(",");
+            let own: &[&str] = if spec.helper.is_some() { &["job_take", "job_result"] } else { &[] };
+            let allowed = HARMLESS_TOOLS.iter().chain(own).map(|t| format!("mcp__agent-deck__{t}")).collect::<Vec<_>>().join(",");
             let mcp = server.claude_mcp_config(Some(spec.id))?;
             let settings = server.claude_settings(spec.id)?;
-            format!("{agent} --mcp-config={} --settings={} --allowedTools={allowed}", quote(&mcp), quote(&settings))
+            format!("{agent} --mcp-config={} --settings={} --allowedTools={allowed}{words}", quote(&mcp), quote(&settings))
         }
         (Kind::Codex, Some(server)) => {
             let instance = server.instance_file(Some(spec.id))?;
@@ -535,8 +548,29 @@ mod tests {
         config.claude_command = skip.into();
         assert_eq!(run(&config, Kind::Claude, Start::Fresh), skip);
         config.claude_skip_permissions = false;
-        assert!(asks_nobody(Kind::Claude, &config) && !asks_nobody(Kind::Codex, &config) && !asks_nobody(Kind::Shell, &config));
-        assert!(!asks_nobody(Kind::Claude, &Config::default()));
+        let pane = |kind, helper| PaneSpec {
+            id: 1,
+            kind,
+            cwd: "x".into(),
+            name: "x".into(),
+            color: None,
+            scheme: None,
+            font_family: None,
+            font_size: None,
+            session: None,
+            private: false,
+            helper,
+        };
+        let helper = crate::helpers::Helper { number: 1, line: "x".into(), job: None };
+        assert!(asks_nobody(&pane(Kind::Claude, None), &config));
+        assert!(!asks_nobody(&pane(Kind::Codex, None), &config) && !asks_nobody(&pane(Kind::Shell, None), &config));
+        assert!(!asks_nobody(&pane(Kind::Claude, Some(helper.clone())), &config));
+        assert!(!asks_nobody(&pane(Kind::Claude, None), &Config::default()));
+        // A helper's whole command: no leave to do anything, its words last and within quotes.
+        let start = Start::Say(None, "Take it & \"run\" %PATH%".into());
+        let options = pty_options(&pane(Kind::Claude, Some(helper)), &config, &start, None).unwrap();
+        let text = format!("{options:?}");
+        assert!(text.contains("claude --permission-mode auto") && !text.contains("dangerously"), "{text}");
     }
 
     #[test]
@@ -558,6 +592,7 @@ mod tests {
             font_size: None,
             session: None,
             private: false,
+            helper: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         (Session::spawn(&spec, &config, &Start::Fresh, None, tx, egui::Context::default(), 3).unwrap(), rx)

@@ -59,6 +59,7 @@ struct Board {
     folder: Option<PathBuf>,
     jobs: Vec<Job>,
     helper: Helper,
+    holds: bool,
     restart: bool,
     leave: bool,
     broken: Option<Instant>,
@@ -264,6 +265,21 @@ impl Link {
     /// How long ago the line broke, while it is being called again.
     pub fn broken(&self) -> Option<Duration> {
         self.shared.board().broken.map(|t| t.elapsed())
+    }
+
+    /// This window has the link of this PC; another one may be open beside it.
+    pub fn holds(&self) -> bool {
+        self.shared.board().holds
+    }
+
+    /// This PC takes jobs, and this window has the link.
+    pub fn here(&self) -> bool {
+        self.shared.board().helper.here
+    }
+
+    /// An agent took this job and never answered it.
+    pub fn unanswered(&self, id: &str) {
+        self.order(Event::Unanswered(id.into()));
     }
 
     /// Yes or no to something in `Helper::asks`.

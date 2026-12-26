@@ -55,6 +55,7 @@ pub enum Event {
     UpdatesByThemselves(bool),
     Answer(String, bool),
     StopHelper,
+    Unanswered(String),
     RestartNow { panes: usize, dir: Option<PathBuf> },
     Restarted { back: usize },
     Helped(String, Outcome),
@@ -466,6 +467,7 @@ impl Keeper {
         put!(paired, self.settings.other.is_some());
         put!(folder, self.settings.talk_folder.clone());
         put!(trouble, self.trouble.clone());
+        put!(holds, self.lock.is_some());
         put!(helper, self.helper());
         put!(restart, self.restart.as_ref().is_some_and(|p| p.stage == Stage::Wanted));
         put!(broken, self.broken);
@@ -951,6 +953,13 @@ impl Keeper {
                         self.shared.ctx.request_repaint();
                     }
                     Err(e) => self.end_restart("failed", |_| format!("The restart couldn't be begun: {e}")),
+                }
+            }
+            Event::Unanswered(id) => {
+                if self.mail.as_ref().and_then(|m| m.job(&id)).is_some_and(|j| j.theirs && j.state == "taken") {
+                    let mut o = Outcome::new("unclear", "The helper took it and then stood still for an hour without an answer");
+                    o.not_tried = "It isn't known what of it was done".into();
+                    self.helped_without(&id, &o);
                 }
             }
             Event::Restarted { back } => {

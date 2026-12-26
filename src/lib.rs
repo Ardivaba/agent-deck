@@ -4,6 +4,7 @@ pub mod control;
 pub mod detach;
 mod fonts;
 mod ghost;
+pub mod helpers;
 mod helping;
 mod input;
 mod layout;

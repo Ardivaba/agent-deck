@@ -57,6 +57,8 @@ fn kind_icon(kind: Kind) -> &'static str {
     }
 }
 
+mod helpers;
+
 struct Pane {
     spec: PaneSpec,
     session: Result<Session, String>,
@@ -64,11 +66,17 @@ struct Pane {
     close_armed: Option<Instant>,
     /// Its agent was started with leave to do anything without asking.
     asks_nobody: bool,
+    /// For a helper: since when it hasn't been working.
+    stands_since: Instant,
 }
 
 impl Pane {
     fn status(&self) -> Status {
-        self.session.as_ref().map_or(Status::Exited, Session::status)
+        match &self.session {
+            Ok(session) => session.status(),
+            Err(e) if e == helpers::WAITS => Status::Idle,
+            Err(_) => Status::Exited,
+        }
     }
 
     fn title(&self) -> &str {
@@ -164,6 +172,7 @@ pub struct App {
     toast: Option<(String, Instant)>,
     folder_dialog: Option<Receiver<Option<PathBuf>>>,
     together: Together,
+    question: Option<helpers::Question>,
     guests: BTreeMap<PaneId, Guest>,
     /// The other PC's panes as last heard, for the moment in which a broken line is called again.
     their_cards: Vec<Card>,
@@ -236,6 +245,7 @@ impl App {
             toast: warning.or(server_warning).map(|w| (w, Instant::now())),
             folder_dialog: None,
             together,
+            question: None,
             guests: BTreeMap::new(),
             their_cards: Vec::new(),
             paired: false,
@@ -287,6 +297,7 @@ impl App {
             font_size: None,
             session: None,
             private: false,
+            helper: None,
         };
         self.add(spec, &Start::Fresh, ctx);
         self.dock(id, place);
@@ -317,15 +328,15 @@ impl App {
         self.next_id = self.next_id.max(spec.id + 1);
         let started = SystemTime::now();
         let session = self.spawn(&spec, start, ctx);
-        let asks_nobody = session::asks_nobody(spec.kind, &self.config);
-        self.panes.insert(spec.id, Pane { spec, session, started, close_armed: None, asks_nobody });
+        let asks_nobody = session::asks_nobody(&spec, &self.config);
+        self.panes.insert(spec.id, Pane { spec, session, started, close_armed: None, asks_nobody, stands_since: Instant::now() });
     }
 
     /// Start a pane again where its agent left off.
     fn reopen(&mut self, mut spec: PaneSpec, ctx: &egui::Context) {
-        let start = self.continuation(&spec);
+        let start = self.helper_goes_on(&spec, self.continuation(&spec));
         spec.session = match &start {
-            Start::Session(id) => Some(id.clone()),
+            Start::Session(id) | Start::Say(Some(id), _) => Some(id.clone()),
             _ => None,
         };
         self.add(spec, &start, ctx);
@@ -1455,8 +1466,11 @@ impl App {
         let body = Rect::from_min_max(pos2(body.min.x, header.max.y), body.max);
         match &mut pane.session {
             Err(e) => {
-                let text = format!("{e}\n\nPress Enter to try again");
-                ui.painter().text(body.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), palette.ansi[9]);
+                let waits = e == helpers::WAITS;
+                let text = if waits { e.clone() } else { format!("{e}\n\nPress Enter to try again") };
+                let color = if waits { mix(palette.fg, palette.bg, 0.35) } else { palette.ansi[9] };
+                let galley = ui.painter().layout(text, FontId::proportional(14.0), color, (body.width() - 24.0).max(40.0));
+                ui.painter().galley(body.center() - galley.size() / 2.0, galley, color);
             }
             Ok(session) => {
                 let look = view::Look {
@@ -1775,6 +1789,7 @@ impl eframe::App for App {
         if Instant::now() > self.next_save {
             self.next_save = Instant::now() + Duration::from_secs(2);
             self.find_codex_sessions();
+            self.look_after_helpers(ctx);
             self.save_if_changed();
         }
         ctx.request_repaint_after(Duration::from_secs(5));
@@ -1816,6 +1831,7 @@ impl eframe::App for App {
         self.ask_window(&ctx, &mut actions);
         self.appearance_window(&ctx);
         self.together.window(&ctx, &palette);
+        self.helpers_window(&ctx, &palette);
         #[cfg(debug_assertions)]
         self.picture(&ctx);
         self.show_toast(&ctx);
