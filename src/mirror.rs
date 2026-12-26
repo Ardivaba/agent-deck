@@ -46,7 +46,7 @@ impl Seen {
             text.push_str(&cursor);
             self.cursor = cursor;
         }
-        (!text.is_empty()).then(|| Screen { pane, cols: cols as u16, rows: rows as u16, text })
+        (!text.is_empty()).then_some(Screen { pane, cols: cols as u16, rows: rows as u16, text })
     }
 }
 
@@ -196,7 +196,9 @@ mod tests {
                 for col in 0..self.here.columns() {
                     let at = Point::new(Line(row as i32), Column(col));
                     let (a, b) = (&self.here.grid()[at], &self.there.grid()[at]);
-                    let look = |c: &Cell| (c.c, c.bg, c.flags - Flags::WRAPLINE, (c.c != ' ').then_some(c.fg));
+                    // (A tab lies in its cell as such, and goes over as the blank it looks like.)
+                    let sign = |c: &Cell| if c.c == '\t' { ' ' } else { c.c };
+                    let look = |c: &Cell| (sign(c), c.bg, c.flags - Flags::WRAPLINE, (sign(c) != ' ').then_some(c.fg));
                     assert_eq!(look(a), look(b), "line {row}, column {col}");
                 }
             }

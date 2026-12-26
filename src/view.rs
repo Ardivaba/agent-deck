@@ -99,10 +99,27 @@ pub fn show(
 
     let ppp = ui.pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let font = FontId::new(look.size, look.faces.regular.clone());
     // Averaging a long run gives the exact advance the layouter uses, without rounding.
-    let probe = ui.painter().layout_no_wrap("M".repeat(64), font, Color32::WHITE);
-    let cell = vec2(probe.size().x / 64.0, snap(probe.size().y).max(1.0));
+    let measure = |size: f32| {
+        let font = FontId::new(size, look.faces.regular.clone());
+        let probe = ui.painter().layout_no_wrap("M".repeat(64), font, Color32::WHITE);
+        vec2(probe.size().x / 64.0, snap(probe.size().y).max(1.0))
+    };
+    let mut cell = measure(look.size);
+    // Another PC's pane has the size it has there: drawn smaller until all of it fits.
+    let mut size = look.size;
+    if session.is_mirror() && cell.x > 0.0 {
+        let (cols, rows) = {
+            let term = session.term.lock();
+            (term.columns() as f32, term.screen_lines() as f32)
+        };
+        let room = rect.shrink(PADDING).size();
+        while size > 5.0 && (cell.x * cols > room.x || cell.y * rows > room.y) {
+            size -= 0.5;
+            cell = measure(size);
+        }
+    }
+    let look = &Look { palette: look.palette, faces: look.faces.clone(), size };
     if cell.x <= 0.0 {
         return out;
     }

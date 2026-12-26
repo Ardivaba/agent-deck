@@ -3,10 +3,12 @@
 use crate::control::{Call, INSTRUCTIONS, Reply, SESSION_REPORT, Server};
 use crate::fonts::Fonts;
 use crate::ghost::{Ghost, Stop, Target};
+use crate::link::{Card, State};
 use crate::layout::{Dir, Handle, Node, PRESETS, PaneId, Side, neighbor};
 use crate::resume::{self, Start};
 use crate::session::{Session, SessionEvent, Status};
-use crate::together::Together;
+use crate::mirror::Seen;
+use crate::together::{self, Together, called};
 use crate::theme::{Config, Kind, PANE_COLORS, PaneSpec, Palette, Scheme, Workspace, hex, mix, parse_color};
 use crate::view;
 use eframe::egui::{
@@ -14,7 +16,7 @@ use eframe::egui::{
     PopupCloseBehavior, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,6 +39,13 @@ const I_GRID: &str = "\u{f0570}";
 const I_COLUMNS: &str = "\u{f056d}";
 const I_ROWS: &str = "\u{f0572}";
 const I_MAIN: &str = "\u{f056e}";
+const I_EYE: &str = "\u{f0208}";
+const I_LOCK: &str = "\u{f033e}";
+
+/// Panes of the other PC get numbers of their own here, far above ours.
+const GUEST: PaneId = 1 << 40;
+/// The other PC gets a pane's changes at most this often.
+const EVERY: Duration = Duration::from_millis(100);
 
 fn kind_icon(kind: Kind) -> &'static str {
     match kind {
@@ -67,9 +76,20 @@ impl Pane {
     }
 }
 
+/// A pane of the other PC, open here to be looked at.
+struct Guest {
+    /// Its number over there.
+    number: u64,
+    card: Card,
+    screen: Session,
+    /// It is shown over there just now.
+    here: bool,
+}
+
 /// Things to do once the panes are no longer borrowed by the drawing code.
 enum Action {
     Open(Kind),
+    OpenGuest(u64),
     Close(PaneId),
     Restart(PaneId),
     Focus(PaneId),
@@ -135,6 +155,11 @@ pub struct App {
     toast: Option<(String, Instant)>,
     folder_dialog: Option<Receiver<Option<PathBuf>>>,
     together: Together,
+    guests: BTreeMap<PaneId, Guest>,
+    /// There is another PC that knows this one.
+    paired: bool,
+    /// What the other PC has seen of each pane it looks at: the round, the screen, and when.
+    seen: HashMap<PaneId, (u32, Seen, Instant)>,
     #[cfg(debug_assertions)]
     demo: Option<Demo>,
 }
@@ -196,6 +221,9 @@ impl App {
             toast: warning.or(server_warning).map(|w| (w, Instant::now())),
             folder_dialog: None,
             together,
+            guests: BTreeMap::new(),
+            paired: false,
+            seen: HashMap::new(),
             #[cfg(debug_assertions)]
             demo,
         })
@@ -242,14 +270,21 @@ impl App {
             font_family: None,
             font_size: None,
             session: None,
+            private: false,
         };
+        self.add(spec, &Start::Fresh, ctx);
+        self.dock(id, place);
+        id
+    }
+
+    /// Give a pane its place: where it was asked for, or beside the one in focus.
+    fn dock(&mut self, id: PaneId, place: Option<(PaneId, Side)>) {
         let place = place.or_else(|| {
             let target = self.focused?;
             let rect = self.rects.iter().find(|(p, _)| *p == target).map(|(_, r)| *r);
             let wide = rect.is_none_or(|r| r.width() > r.height() * 1.3);
             Some((target, if wide { Side::Right } else { Side::Down }))
         });
-        self.add(spec, &Start::Fresh, ctx);
         match &mut self.layout {
             Some(tree) => {
                 if !place.is_some_and(|(target, side)| tree.insert(target, id, side)) {
@@ -260,7 +295,6 @@ impl App {
         }
         self.maximized = None;
         self.focused = Some(id);
-        id
     }
 
     fn add(&mut self, spec: PaneSpec, start: &Start, ctx: &egui::Context) {
@@ -320,6 +354,7 @@ impl App {
     fn close(&mut self, id: PaneId) {
         let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
         self.panes.remove(&id);
+        self.guests.remove(&id);
         if let Some(server) = &self.server {
             server.forget(id);
         }
@@ -336,6 +371,9 @@ impl App {
 
     /// Close from the UI: a pane that is busy needs a second request, as closing kills its work.
     fn request_close(&mut self, id: PaneId) {
+        if self.guests.contains_key(&id) {
+            return self.close(id);
+        }
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let armed = pane.close_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         if pane.status() == Status::Working && !armed {
@@ -365,6 +403,7 @@ impl App {
             Action::Open(kind) => {
                 self.open(kind, self.directory(), None, ctx);
             }
+            Action::OpenGuest(number) => self.open_guest(number, ctx),
             Action::Close(id) => self.request_close(id),
             Action::Restart(id) => {
                 if let Some(spec) = self.panes.get(&id).map(|p| p.spec.clone()) {
@@ -539,7 +578,7 @@ impl App {
         json!({
             "you_are_in_pane": caller,
             "panes": panes,
-            "layout": self.layout.as_ref().map(Node::to_json),
+            "layout": self.own_layout().as_ref().map(Node::to_json),
             "focused": self.focused,
             "maximized": self.maximized,
             "appearance": {
@@ -614,7 +653,7 @@ impl App {
                 }
             }
             "set_layout" => {
-                let current = self.layout.as_ref().map(Node::panes).unwrap_or_default();
+                let current = self.own_layout().as_ref().map(Node::panes).unwrap_or_default();
                 let tree = match (args.get("preset"), args.get("layout")) {
                     (Some(preset), None) => {
                         let mut order = Vec::new();
@@ -632,6 +671,12 @@ impl App {
                     _ => return Err("give either preset or layout".into()),
                 };
                 self.layout = Some(tree);
+                // Agents neither see nor move the other PC's panes: those go back to the right.
+                let focused = self.focused;
+                for id in self.guests.keys().copied().collect::<Vec<_>>() {
+                    self.dock(id, None);
+                }
+                self.focused = focused;
                 self.maximized = None;
             }
             "set_appearance" => {
@@ -849,6 +894,24 @@ impl App {
     fn picture(&mut self, ctx: &egui::Context) {
         let Some(demo) = &mut self.demo else { return };
         demo.demo.step(&mut self.together);
+        if demo.demo.what == "private" && demo.started.elapsed() > Duration::from_secs(5) && let Some(pane) = self.panes.values_mut().next() {
+            pane.spec.private = true;
+        }
+        if matches!(demo.demo.what.as_str(), "panes" | "private") {
+            if self.panes.is_empty() {
+                for (name, color) in [("ui", "orange"), ("levels", "blue"), ("bank", "green")] {
+                    let id = self.open(Kind::Shell, self.directory(), None, ctx);
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        (p.spec.name, p.spec.color, p.spec.private) = (name.into(), Some(color.into()), name == "bank");
+                    }
+                }
+                self.config.show_terminals = true;
+            }
+            if self.guests.is_empty() && self.together.link().theirs().len() == 3 && self.panes.values().next().is_some_and(|p| !p.spec.private) {
+                self.open_guest(1, ctx);
+            }
+        }
+        let Some(demo) = &mut self.demo else { return };
         ctx.request_repaint_after(Duration::from_millis(100));
         let Some(path) = std::env::var_os("AGENT_DECK_PICTURE") else { return };
         if demo.started.elapsed() > Duration::from_secs(7) && !demo.asked {
@@ -877,6 +940,17 @@ impl App {
         let schemes = self.config.schemes();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            let other = self.together.other();
+            if let Some(other) = &other {
+                self.their_panes(ui, palette, other, actions);
+                ui.add_space(10.0);
+                ui.label(RichText::new(called(&self.together.link().name())).strong().color(together::mine(palette)));
+                ui.checkbox(&mut self.config.show_terminals, format!("Show {other} my terminals"));
+                // Said where the switch is, before and after it is turned on.
+                let then = if self.config.show_terminals { "" } else { "then " };
+                let what = format!("{other} {then}sees everything on them, passwords too, if one stands there. Not the private ones: right-click a pane.");
+                ui.label(RichText::new(what).size(11.0).color(dim));
+            }
             for id in self.layout.as_ref().map(Node::panes).unwrap_or_default() {
                 let Some(pane) = self.panes.get_mut(&id) else { continue };
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
@@ -897,6 +971,13 @@ impl App {
                     FontId::proportional(11.0),
                     status_color,
                 );
+                let watched = self.seen.contains_key(&id);
+                let status = if watched || other.is_some() && pane.spec.private {
+                    let (mark, color) = if watched { (I_EYE, together::theirs(palette)) } else { (I_LOCK, dim) };
+                    painter.text(pos2(status.min.x - 7.0, rect.min.y + 15.0), Align2::RIGHT_CENTER, mark, FontId::proportional(13.0), color)
+                } else {
+                    status
+                };
                 let line = |y: f32, text: String, size: f32, color: Color32, right: f32| {
                     let width = (right - left).max(10.0);
                     let galley = elided(ui, text, size, color, width);
@@ -974,10 +1055,14 @@ impl App {
         self.rects = rects;
         let popup_open = Popup::is_any_open(ui.ctx());
         let keyboard_free = self.ask.is_none() && self.renaming.is_none() && !popup_open && ui.memory(|m| {
-            m.focused().is_none_or(|f| self.panes.keys().any(|p| f == terminal_id(*p)))
+            m.focused().is_none_or(|f| self.panes.keys().chain(self.guests.keys()).any(|p| f == terminal_id(*p)))
         });
         for (id, rect) in &shown {
-            self.pane(ui, *id, *rect, global, keyboard_free, actions);
+            if self.guests.contains_key(id) {
+                self.guest(ui, *id, *rect, global, actions);
+            } else {
+                self.pane(ui, *id, *rect, global, keyboard_free, actions);
+            }
         }
         if self.renaming.as_ref().is_some_and(|r| !self.panes.contains_key(&r.id)) {
             self.renaming = None;
@@ -990,6 +1075,214 @@ impl App {
         }
         self.drag_and_drop(ui, global);
         self.dropped_files(ui, &shown);
+    }
+
+    /// The layout without the other PC's panes: what is saved, and what agents know.
+    fn own_layout(&self) -> Option<Node> {
+        self.guests.keys().fold(self.layout.clone(), |tree, id| tree.and_then(|t| t.remove(*id)))
+    }
+
+    // ---- The other PC's panes ---------------------------------------------------------------
+
+    /// Tell the other PC which panes it may see, send what it looks at, and take what comes from there.
+    fn share(&mut self, ctx: &egui::Context) {
+        // Whoever is connected next begins with nothing shown, whichever side ended it.
+        let paired = self.together.link().paired();
+        if self.paired && !paired {
+            self.config.show_terminals = false;
+        }
+        self.paired = paired;
+        let state = self.together.link().state();
+        let connected = matches!(state, State::Connected { .. });
+        if self.together.other().is_none() {
+            for id in self.guests.keys().copied().collect::<Vec<_>>() {
+                self.close(id);
+            }
+        }
+
+        // Ours. A private pane isn't in the list, so nothing over there knows of it.
+        let mut cards = Vec::new();
+        if connected && self.config.show_terminals {
+            for id in self.own_layout().as_ref().map(Node::panes).unwrap_or_default() {
+                let Some(pane) = self.panes.get(&id).filter(|p| !p.spec.private) else { continue };
+                let status = match pane.status() {
+                    Status::Working => "working",
+                    Status::Attention => "turn",
+                    Status::Idle => "idle",
+                    Status::Exited => "exited",
+                };
+                let (name, color) = (pane.spec.name.clone(), pane.spec.color.clone());
+                cards.push(Card { id, kind: pane.spec.kind, name, color, status: status.into(), title: pane.title().into() });
+            }
+        }
+        let link = self.together.link();
+        let may = |id: u64| cards.iter().any(|c| c.id == id);
+        let watched: Vec<_> = link.watched().into_iter().filter(|(id, _)| may(*id)).collect();
+        self.seen.retain(|id, _| watched.iter().any(|(w, _)| w == id));
+        for (id, round) in watched {
+            let Some(Ok(session)) = self.panes.get(&id).map(|p| p.session.as_ref()) else { continue };
+            let long_ago = Instant::now() - EVERY;
+            let seen = self.seen.entry(id).or_insert_with(|| (round, Seen::default(), long_ago));
+            if seen.0 != round {
+                *seen = (round, Seen::default(), long_ago);
+            }
+            let wait = EVERY.saturating_sub(seen.2.elapsed());
+            if wait > Duration::ZERO || !link.room() {
+                ctx.request_repaint_after(wait.max(Duration::from_millis(20)));
+            } else if let Some(screen) = seen.1.changes(id, &session.term.lock()) {
+                seen.2 = Instant::now();
+                link.send_screen(screen);
+            }
+        }
+        link.set_panes(cards);
+
+        // Theirs. What is no longer shown over there is gone here at once, its last picture too.
+        let theirs = link.theirs();
+        let palette = self.config.palette(None);
+        for guest in self.guests.values_mut() {
+            match theirs.iter().find(|c| c.id == guest.number) {
+                Some(card) => {
+                    guest.card.clone_from(card);
+                    guest.here = true;
+                }
+                None => {
+                    if connected && guest.here {
+                        guest.screen = Session::mirror(palette.clone(), ctx.clone());
+                    }
+                    guest.here &= !connected;
+                }
+            }
+        }
+        link.watch(self.guests.values().filter(|g| g.here).map(|g| g.number).collect());
+        while let Some(screen) = link.next_screen() {
+            if let Some(guest) = self.guests.values_mut().find(|g| g.number == screen.pane && g.here) {
+                guest.screen.show(&screen);
+            }
+        }
+    }
+
+    fn open_guest(&mut self, number: u64, ctx: &egui::Context) {
+        if let Some((id, _)) = self.guests.iter().find(|(_, g)| g.number == number) {
+            return self.run(Action::Focus(*id), ctx);
+        }
+        let Some(card) = self.together.link().theirs().into_iter().find(|c| c.id == number) else { return };
+        let id = (0..).map(|n| GUEST + n).find(|id| !self.guests.contains_key(id)).unwrap_or(GUEST);
+        let screen = Session::mirror(self.config.palette(None), ctx.clone());
+        self.guests.insert(id, Guest { number, card, screen, here: true });
+        self.dock(id, None);
+    }
+
+    /// The upper part of the side panel: what the other PC shows of itself.
+    fn their_panes(&self, ui: &mut Ui, palette: &Palette, other: &str, actions: &mut Vec<Action>) {
+        let dim = mix(palette.fg, palette.bg, 0.45);
+        let link = self.together.link();
+        ui.add_space(2.0);
+        ui.label(RichText::new(other).strong().color(together::theirs(palette)));
+        if !matches!(link.state(), State::Connected { .. }) {
+            ui.label(RichText::new(format!("Waiting for {other}")).size(12.0).color(dim));
+            return;
+        }
+        let cards = link.theirs();
+        if cards.is_empty() {
+            ui.label(RichText::new(format!("{other} hasn't turned on showing terminals")).size(12.0).color(dim));
+        }
+        for card in cards {
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+            let painter = ui.painter_at(rect);
+            let open = self.guests.iter().find(|(_, g)| g.number == card.id).map(|(id, _)| *id);
+            let selected = open.is_some() && self.focused == open;
+            if selected || response.hovered() {
+                painter.rect_filled(rect, 5.0, mix(palette.bg, palette.fg, if selected { 0.12 } else { 0.06 }));
+            }
+            let color = card.color.as_deref().and_then(parse_color).unwrap_or(dim);
+            painter.rect_filled(Rect::from_min_size(rect.min + vec2(3.0, 7.0), vec2(3.0, rect.height() - 14.0)), 1.5, color);
+            let (status, status_color) = status_look(card_status(&card), palette);
+            let right = pos2(rect.max.x - 8.0, rect.min.y + 15.0);
+            let status = painter.text(right, Align2::RIGHT_CENTER, status, FontId::proportional(11.0), status_color);
+            for (y, text, size, color, to) in [
+                (15.0, format!("{}  {}", kind_icon(card.kind), card.name), 13.5, palette.fg, status.min.x - 6.0),
+                (33.0, card.title.clone(), 11.5, dim, rect.max.x - 8.0),
+            ] {
+                let left = rect.min.x + 14.0;
+                let galley = elided(ui, text, size, color, (to - left).max(10.0));
+                painter.galley(pos2(left, rect.min.y + y - galley.size().y / 2.0), galley, color);
+            }
+            let response = response.on_hover_text(format!("Look at {other}'s pane"));
+            if response.clicked() {
+                actions.push(Action::OpenGuest(card.id));
+            }
+        }
+    }
+
+    /// A tile with a pane of the other PC. Nothing one does in it goes there.
+    fn guest(&mut self, ui: &mut Ui, id: PaneId, rect: Rect, global: &Palette, actions: &mut Vec<Action>) {
+        let focused = self.focused == Some(id);
+        let maximized = self.maximized.is_some();
+        let other = self.together.other().unwrap_or_default();
+        let connected = matches!(self.together.link().state(), State::Connected { .. });
+        let faces = self.fonts.faces(self.config.font_family.as_deref());
+        let Some(guest) = self.guests.get_mut(&id) else { return };
+        let mark = together::theirs(global);
+        let color = guest.card.color.as_deref().and_then(parse_color).unwrap_or(mix(global.bg, global.fg, 0.3));
+        ui.painter().rect_filled(rect, 6.0, global.bg);
+        let body = rect.shrink(self.config.border_width.max(1.0));
+
+        let header = Rect::from_min_max(body.min, pos2(body.max.x, body.min.y + HEADER));
+        let tint = mix(global.bg, color, if focused { 0.30 } else { 0.13 });
+        ui.painter().rect_filled(header, egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, tint);
+        let grip = ui.interact(header, Id::unique(("header", id)), Sense::click_and_drag());
+        if grip.is_pointer_button_down_on() && !focused {
+            actions.push(Action::Focus(id));
+        }
+        if grip.drag_started() && !maximized {
+            self.dragging = Some(id);
+        }
+        let mut bar = ui.new_child(UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+        bar.set_clip_rect(header.intersect(ui.clip_rect()));
+        bar.spacing_mut().item_spacing.x = 8.0;
+        if icon_button(&mut bar, I_CLOSE, "Close here; it goes on over there").clicked() {
+            actions.push(Action::Close(id));
+        }
+        let (icon, tip) = if maximized { (I_RESTORE, "Restore") } else { (I_MAX, "Maximize (Ctrl+Shift+Enter)") };
+        if icon_button(&mut bar, icon, tip).clicked() {
+            actions.push(Action::Maximize(id));
+        }
+        // (a narrow tile keeps its name; that one can only look is said by the eye and its color)
+        let whose = if header.width() > 420.0 { format!("{I_EYE}  {other}'s, view only") } else { format!("{I_EYE}  {other}'s") };
+        bar.label(RichText::new(whose).size(12.0).color(mark)).on_hover_text("View only: nothing you do here goes there");
+        let space = bar.available_width();
+        let name = elided(ui, format!("{}  {}", kind_icon(guest.card.kind), guest.card.name), 13.5, global.fg, space);
+        let used = name.size().x + 12.0;
+        let at = |h: f32| header.center().y - h / 2.0;
+        ui.painter().galley(pos2(header.min.x + 8.0, at(name.size().y)), name, global.fg);
+        if space - used > 30.0 {
+            let dim = mix(global.fg, tint, 0.5);
+            let title = elided(ui, guest.card.title.clone(), 12.0, dim, space - used);
+            ui.painter().galley(pos2(header.min.x + 8.0 + used, at(title.size().y)), title, dim);
+        }
+
+        let body = Rect::from_min_max(pos2(body.min.x, header.max.y), body.max);
+        let look = view::Look { palette: global, faces, size: self.config.font_size };
+        let out = view::show(ui, body, terminal_id(id), guest.card.kind, &mut guest.screen, &look, false, false);
+        if out.pressed && !focused {
+            actions.push(Action::Focus(id));
+        }
+        actions.extend(out.copy.map(Action::Copy));
+        // Said over it, so that nobody takes an old picture for a live one.
+        let why = if !connected {
+            Some(format!("Waiting for {other}. This is how it was."))
+        } else if !guest.here {
+            Some(format!("{other} no longer shows this pane."))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let strip = Rect::from_min_max(pos2(body.min.x, body.max.y - 28.0), body.max);
+            ui.painter().rect_filled(strip, 0.0, mix(global.bg, global.fg, 0.15));
+            ui.painter().text(strip.center(), Align2::CENTER_CENTER, why, FontId::proportional(13.0), global.fg);
+        }
+        let edge = if focused { mark } else { mix(mark, global.bg, 0.5) };
+        ui.painter().rect_stroke(rect, 6.0, Stroke::new(self.config.border_width.max(1.0), edge), StrokeKind::Inside);
     }
 
     fn divider(&mut self, ui: &mut Ui, handle: &Handle, palette: &Palette) {
@@ -1094,6 +1387,13 @@ impl App {
             }
             Status::Idle => {}
         }
+        if let Some(other) = self.together.other() {
+            if self.seen.contains_key(&id) {
+                bar.label(RichText::new(I_EYE).size(14.0).color(together::theirs(global))).on_hover_text(format!("{other} is looking at this pane"));
+            } else if pane.spec.private {
+                bar.label(RichText::new(I_LOCK).size(12.0).weak()).on_hover_text(format!("Private: {other} doesn't know of this pane"));
+            }
+        }
         if self.renaming.as_ref().is_some_and(|r| r.id == id && r.place == RenameIn::Header) {
             let width = bar.available_width().min(280.0);
             let area = Rect::from_min_size(header.min + vec2(5.0, 2.0), vec2(width, HEADER - 4.0));
@@ -1173,7 +1473,7 @@ impl App {
             let (target, rect) = self.rects.iter().find(|(t, r)| *t != id && r.contains(p))?;
             Some((*target, *rect, drop_side(*rect, p)))
         });
-        if released || !self.panes.contains_key(&id) {
+        if released || !(self.panes.contains_key(&id) || self.guests.contains_key(&id)) {
             self.dragging = None;
             if let (Some((target, _, side)), Some(tree)) = (target, &mut self.layout) {
                 match side {
@@ -1328,7 +1628,7 @@ impl App {
     }
 
     fn save_if_changed(&mut self) {
-        if let (Some(tree), false) = (&self.layout, self.panes.is_empty()) {
+        if let (Some(tree), false) = (self.own_layout(), self.panes.is_empty()) {
             let panes = self.panes.values().map(|p| p.spec.clone()).collect();
             self.config.workspace = Some(Workspace { layout: tree.to_json(), panes });
         }
@@ -1368,6 +1668,7 @@ impl eframe::App for App {
             }
             let _ = call.reply.send(reply);
         }
+        self.share(ctx);
         let window_focused = ctx.input(|i| i.focused);
         let mut alert = false;
         for (id, pane) in &mut self.panes {
@@ -1405,7 +1706,7 @@ impl eframe::App for App {
         egui::Panel::top("toolbar").exact_size(36.0).frame(bar).show_separator_line(false).show(ui, |ui| {
             self.toolbar(ui, &mut actions);
         });
-        if self.config.sidebar && !self.panes.is_empty() {
+        if self.config.sidebar && (!self.panes.is_empty() || self.together.other().is_some()) {
             let side = Frame::new().fill(chrome).inner_margin(Margin::symmetric(8, 4));
             egui::Panel::left("sidebar")
                 .default_size(230.0)
@@ -1496,6 +1797,16 @@ fn status_look(status: Status, p: &Palette) -> (&'static str, Color32) {
         Status::Attention => ("● your turn", p.ansi[11]),
         Status::Idle => ("○ idle", mix(p.fg, p.bg, 0.45)),
         Status::Exited => ("exited", p.ansi[9]),
+    }
+}
+
+/// A pane of the other PC says in a word how it stands.
+fn card_status(card: &Card) -> Status {
+    match card.status.as_str() {
+        "working" => Status::Working,
+        "turn" => Status::Attention,
+        "exited" => Status::Exited,
+        _ => Status::Idle,
     }
 }
 
@@ -1593,6 +1904,7 @@ fn pane_menu(
             ui.separator();
             choice(ui, &mut spec.font_family, look.families.iter());
         });
+        ui.checkbox(&mut spec.private, "Private").on_hover_text("The other PC never hears of this pane, not even that there is one");
         ui.separator();
         menu_item(ui, "Split right", "", actions, || Action::Split(id, Side::Right));
         menu_item(ui, "Split down", "", actions, || Action::Split(id, Side::Down));
