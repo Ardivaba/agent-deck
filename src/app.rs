@@ -76,7 +76,7 @@ impl Pane {
         match &self.session {
             Ok(session) if self.spec.helper.is_some() => self.stands.status(session.status()),
             Ok(session) => session.status(),
-            Err(e) if e == helpers::WAITS => Status::Idle,
+            Err(e) if helpers::waits(e) => Status::Idle,
             Err(_) => Status::Exited,
         }
     }
@@ -148,6 +148,8 @@ pub struct App {
     reopen: Option<Option<Instant>>,
     /// Since when nobody has worked in this window.
     calm_since: Instant,
+    /// When somebody last typed in it, if anybody has.
+    typed: Option<Instant>,
     next_restart_look: Instant,
     saved: Config,
     next_save: Instant,
@@ -223,6 +225,7 @@ impl App {
             start_dir: dir,
             reopen: reopen.then_some(None),
             calm_since: Instant::now(),
+            typed: None,
             next_restart_look: Instant::now(),
             saved,
             next_save: Instant::now(),
@@ -336,9 +339,13 @@ impl App {
 
     /// Start a pane again where its agent left off.
     fn reopen(&mut self, mut spec: PaneSpec, ctx: &egui::Context) {
+        if spec.helper.is_some() && (!self.panes.contains_key(&spec.id) || !self.together.link().holds()) {
+            // It starts as soon as this window has the link: a second window with the same panes mustn't do its job once more.
+            return self.helper_waits(spec);
+        }
         let start = self.helper_goes_on(&spec, self.continuation(&spec));
         spec.session = match &start {
-            Start::Session(id) | Start::Say(Some(id), _) => Some(id.clone()),
+            Start::Session(id) | Start::Say { session: id, .. } => Some(id.clone()),
             _ => None,
         };
         self.add(spec, &start, ctx);
@@ -1476,7 +1483,7 @@ impl App {
         let body = Rect::from_min_max(pos2(body.min.x, header.max.y), body.max);
         match &mut pane.session {
             Err(e) => {
-                let waits = e == helpers::WAITS;
+                let waits = helpers::waits(e);
                 let text = if waits { e.clone() } else { format!("{e}\n\nPress Enter to try again") };
                 let color = if waits { mix(palette.fg, palette.bg, 0.35) } else { palette.ansi[9] };
                 let galley = ui.painter().layout(text, FontId::proportional(14.0), color, (body.width() - 24.0).max(40.0));
@@ -1691,6 +1698,9 @@ impl App {
         // Watched all the time: whoever typed just before the update came is at work, too.
         if ctx.input(|i| !i.events.is_empty()) {
             self.calm_since = Instant::now();
+        }
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)))) {
+            self.typed = Some(Instant::now());
         }
         match self.reopen {
             None => {}

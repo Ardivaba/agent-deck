@@ -16,7 +16,15 @@ const AGAIN: Duration = Duration::from_secs(600);
 /// One that has taken a job and then does nothing for so long is free again; its job is answered as unclear.
 const STANDS: Duration = Duration::from_secs(3600);
 /// Shown in a helper's pane until the first one's folder is trusted.
-pub(super) const WAITS: &str = "Starts when you have said in the first helper that you trust the folder";
+const WAITS: &str = "Starts when you have said in the first helper that you trust the folder";
+/// Shown until this window has the link. In a second window beside the one that has it, it stays so.
+const LINK: &str = "Helpers work in the window that has the link to the other PC";
+
+/// The pane isn't broken: its helper has only not been started yet.
+pub(super) fn waits(why: &str) -> bool {
+    why == WAITS || why == LINK
+}
+
 /// Nobody has typed for so long, if the pane is the one in use.
 const HANDS_OFF: Duration = Duration::from_secs(60);
 
@@ -96,12 +104,41 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
-        let trusted = self.trusted();
-        let next = self.panes.values().find(|p| p.session.as_ref().is_err_and(|e| e == WAITS) && trusted.contains(&p.spec.cwd)).map(|p| p.spec.clone());
-        if let Some(spec) = next {
-            self.add(spec, &Start::Fresh, ctx);
-        }
+        self.start_waiting(ctx);
         self.begin_jobs(ctx);
+    }
+
+    /// A pane for a helper that is started later, see `start_waiting`.
+    pub(super) fn helper_waits(&mut self, spec: PaneSpec) {
+        self.next_id = self.next_id.max(spec.id + 1);
+        let pane = Pane {
+            session: Err(LINK.to_owned()),
+            started: SystemTime::now(),
+            close_armed: None,
+            asks_nobody: false,
+            stands_since: Instant::now(),
+            stands: Stands::Still,
+            spec,
+        };
+        self.panes.insert(pane.spec.id, pane);
+    }
+
+    /// This window has the link: start those that wait. Of a folder nobody has trusted yet only the first, so
+    /// that Claude asks once.
+    fn start_waiting(&mut self, ctx: &egui::Context) {
+        let trusted = self.trusted();
+        let mut asking: Vec<PathBuf> = self.panes.values().filter(|p| p.spec.helper.is_some() && p.session.is_ok()).map(|p| p.spec.cwd.clone()).collect();
+        let mut waiting: Vec<(u8, PaneSpec)> =
+            self.panes.values().filter(|p| p.session.as_ref().is_err_and(|e| waits(e))).filter_map(|p| Some((p.spec.helper.as_ref()?.number, p.spec.clone()))).collect();
+        waiting.sort_by_key(|(number, _)| *number);
+        for (_, spec) in waiting {
+            if trusted.contains(&spec.cwd) || !asking.contains(&spec.cwd) {
+                asking.push(spec.cwd.clone());
+                self.reopen(spec, ctx);
+            } else if let Some(pane) = self.panes.get_mut(&spec.id) {
+                pane.session = Err(WAITS.to_owned());
+            }
+        }
     }
 
     /// Folders in which a helper's Claude has told which conversation it is in: so its user trusts them.
@@ -119,7 +156,7 @@ impl App {
         let mut free = Vec::new();
         let mut calls = false;
         for id in ids {
-            let in_use = self.focused == Some(id) && self.calm_since.elapsed() < HANDS_OFF;
+            let in_use = self.focused == Some(id) && self.typed.is_some_and(|t| t.elapsed() < HANDS_OFF);
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             let own = pane.session.as_ref().map_or(Status::Exited, Session::status);
             let working = own == Status::Working;
@@ -194,7 +231,7 @@ impl App {
             let jobs = self.together.link().jobs();
             for (number, pane) in &all {
                 let (status, color) = status_look(pane.status(), palette);
-                let waits = pane.session.as_ref().is_err_and(|e| e == WAITS);
+                let waits = pane.session.as_ref().is_err_and(|e| waits(e));
                 let title = pane.spec.helper.as_ref().and_then(|h| h.job.as_deref()).filter(|_| pane.status() != Status::Free);
                 let title = title.and_then(|id| jobs.iter().find(|j| j.id == id)).map_or("", |j| j.title.as_str());
                 let mut row = egui::text::LayoutJob::default();
@@ -220,24 +257,32 @@ impl App {
         let Some(helper) = &mut spec.helper else { return };
         let Some(words) = helper.words(job, &spec.cwd) else { return };
         helper.job = Some(job.into());
-        spec.session = None;
-        self.add(spec, &Start::Say(None, words), ctx);
+        let session = resume::new_session_id();
+        spec.session = Some(session.clone());
+        self.add(spec, &Start::Say { session, new: true, words }, ctx);
+        // At once: whatever happens to this window from now on, the job is known to be this conversation's.
+        self.save_if_changed();
     }
 
     /// How a helper's pane goes on after the window was closed: in its conversation, and with its job if it had one.
     pub(super) fn helper_goes_on(&self, spec: &PaneSpec, start: Start) -> Start {
         let Some(helper) = &spec.helper else { return start };
-        let words = helper.job.as_deref().and_then(|j| helper.words(j, &spec.cwd));
+        // Only a job that is still open: another window may have finished it since this one was saved.
+        let jobs = self.together.link().jobs();
+        let open = |id: &&str| jobs.iter().any(|j| j.id == **id && (j.state == "waiting" || j.state == "taken"));
+        let words = helper.job.as_deref().filter(open).and_then(|j| helper.words(j, &spec.cwd));
         match (start, words) {
-            (Start::Session(id), Some(words)) => Start::Say(Some(id), words),
+            (Start::Session(session), Some(words)) => Start::Say { session, new: false, words },
             // Never "the latest one in this folder": that could be somebody else's.
             (Start::Session(id), None) => Start::Session(id),
-            (_, Some(words)) => Start::Say(None, words),
+            (_, Some(words)) => Start::Say { session: resume::new_session_id(), new: true, words },
             _ => Start::Fresh,
         }
     }
 
-    fn start_helpers(&mut self, question: Question, ctx: &egui::Context) {
+    fn start_helpers(&mut self, question: Question) {
+        // They are started by `start_waiting`, the next moment.
+        self.next_save = Instant::now();
         let Question { wish, there } = question;
         let helper = |number| Helper { number, line: wish.line.clone(), job: None };
         for (id, number, make) in &there {
@@ -248,7 +293,8 @@ impl App {
                 if let Err(e) = std::fs::create_dir_all(spec.cwd.join(number.to_string())) {
                     return self.say(format!("{}: {e}", spec.cwd.display()));
                 }
-                self.add(spec, &Start::Fresh, ctx);
+                self.panes.remove(id);
+                self.helper_waits(spec);
             }
         }
         let numbers = self.helper_numbers();
@@ -276,13 +322,7 @@ impl App {
                 private: false,
                 helper: Some(helper(number)),
             };
-            if new.is_empty() {
-                self.add(spec, &Start::Fresh, ctx);
-            } else {
-                self.next_id += 1;
-                let session = Err(WAITS.to_owned());
-                self.panes.insert(id, Pane { spec, session, started: SystemTime::now(), close_armed: None, asks_nobody: false, stands_since: Instant::now(), stands: Stands::Still });
-            }
+            self.helper_waits(spec);
             new.push(id);
         }
         // Small and side by side, below all the others.
@@ -353,7 +393,7 @@ impl App {
         if let Some(start) = answer
             && let Some(question) = self.question.take().filter(|_| start)
         {
-            self.start_helpers(question, ctx);
+            self.start_helpers(question);
         }
     }
 }

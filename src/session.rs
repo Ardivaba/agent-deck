@@ -423,7 +423,7 @@ pub fn asks_nobody(spec: &PaneSpec, config: &Config) -> bool {
 /// An agent's command line, with the flags that continue its conversation.
 fn agent_command(kind: Kind, config: &Config, start: &Start) -> String {
     let session = match start {
-        Start::Session(id) | Start::Say(Some(id), _) if is_session_id(id) => Some(id),
+        Start::Session(id) | Start::Say { session: id, .. } if is_session_id(id) => Some(id),
         _ => None,
     };
     match kind {
@@ -435,6 +435,7 @@ fn agent_command(kind: Kind, config: &Config, start: &Start) -> String {
                 command = format!("{command} {SKIP}");
             }
             match (session, start) {
+                (Some(id), Start::Say { new: true, .. }) => format!("{command} --session-id {id}"),
                 (Some(id), _) => format!("{command} --resume {id}"),
                 (None, Start::Latest) => format!("{command} --continue"),
                 _ => command,
@@ -471,7 +472,7 @@ fn pty_options(
     let agent = agent_command(spec.kind, &config, start);
     // Last on the line. What could end the quotes has been taken out of it, see `helpers::tidy`.
     let words = match start {
-        Start::Say(_, words) if spec.kind == Kind::Claude => format!(" \"{}\"", crate::helpers::tidy(words)),
+        Start::Say { words, .. } if spec.kind == Kind::Claude => format!(" \"{}\"", crate::helpers::tidy(words)),
         _ => String::new(),
     };
     let command = match (spec.kind, server) {
@@ -570,10 +571,10 @@ mod tests {
         assert!(!asks_nobody(&pane(Kind::Claude, Some(helper.clone())), &config));
         assert!(!asks_nobody(&pane(Kind::Claude, None), &Config::default()));
         // A helper's whole command: no leave to do anything, its words last and within quotes.
-        let start = Start::Say(None, "Take it & \"run\" %PATH%".into());
+        let start = Start::Say { session: id.into(), new: true, words: "Take it & \"run\" %PATH%".into() };
         let options = pty_options(&pane(Kind::Claude, Some(helper)), &config, &start, None).unwrap();
         let text = format!("{options:?}");
-        assert!(text.contains("claude --permission-mode auto") && !text.contains("dangerously"), "{text}");
+        assert!(text.contains(&format!("claude --permission-mode auto --session-id {id}")) && !text.contains("dangerously"), "{text}");
     }
 
     #[test]

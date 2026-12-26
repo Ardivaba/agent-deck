@@ -14,8 +14,19 @@ pub enum Start {
     Session(String),
     /// Continue whatever was last active in the folder.
     Latest,
-    /// A helper's first words, in a conversation of its own or in a known one.
-    Say(Option<String>, String),
+    /// A helper's first words for a job. The conversation's number is given to Claude, not learned from it: so it
+    /// is saved before anything is done, and after a crash the helper goes on instead of beginning anew.
+    Say { session: String, new: bool, words: String },
+}
+
+/// A number for a conversation that doesn't exist yet (a random UUID).
+pub fn new_session_id() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("the system gives random numbers");
+    b[6] = b[6] & 0x0f | 0x40;
+    b[8] = b[8] & 0x3f | 0x80;
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
 /// Session ids end up on a command line, so nothing but a plain UUID is ever accepted.
@@ -101,6 +112,8 @@ mod tests {
 
     #[test]
     fn only_uuids_are_session_ids() {
+        let (a, b) = (new_session_id(), new_session_id());
+        assert!(is_session_id(&a) && a != b && a.as_bytes()[14] == b'4', "{a}");
         assert!(is_session_id(A));
         assert!(!is_session_id("01a2a9a6-8079-7e53-b276-5ac1675dc49 "));
         assert!(!is_session_id("x\" & calc & \"xxxxxxxxxxxxxxxxxxxxxxx"));
