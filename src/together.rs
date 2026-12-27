@@ -2,7 +2,7 @@
 //! and the conversation with the taskmaster.
 
 use crate::helping::{self, Do};
-use crate::link::{Link, Spoken, State};
+use crate::link::{Link, Notes, Spoken, State};
 use crate::theme::{Palette, mix};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CursorIcon, FontId, Frame, Key, Layout, Margin, Modifiers, RichText, Stroke, StrokeKind, Ui, pos2,
@@ -25,6 +25,14 @@ const SURE: Duration = Duration::from_secs(4);
 /// A broken line is only spoken of when it takes longer than this.
 const MOMENT: Duration = Duration::from_secs(8);
 
+/// What a folder is chosen for.
+#[derive(Clone, Copy)]
+enum Pick {
+    Helper,
+    Talk,
+    Notes,
+}
+
 pub struct Together {
     link: Link,
     window: bool,
@@ -33,8 +41,8 @@ pub struct Together {
     said: String,
     wrong: Option<String>,
     forget: Option<Instant>,
-    /// A folder is being chosen: for the helper, or that of the conversation.
-    folder: Option<(bool, Receiver<Option<PathBuf>>)>,
+    /// A folder is being chosen, and what for.
+    folder: Option<(Pick, Receiver<Option<PathBuf>>)>,
     /// The window shows what the other PC may do here, not how the two are connected.
     helping: bool,
     /// What a second click would take away there.
@@ -142,12 +150,19 @@ impl Together {
 
     /// The window that connects the two PCs, and shows how it stands.
     pub fn window(&mut self, ctx: &egui::Context, palette: &Palette) {
-        if let Some((helper, folder)) = self.folder.as_ref().and_then(|(h, f)| Some((*h, f.try_recv().ok()?))) {
+        if let Some((pick, folder)) = self.folder.as_ref().and_then(|(p, f)| Some((*p, f.try_recv().ok()?))) {
             self.folder = None;
-            match folder {
-                Some(folder) if helper => self.link.add_folder(folder),
-                Some(folder) => self.link.set_talk_folder(Some(folder)),
-                None => {}
+            if let Some(folder) = folder {
+                match pick {
+                    Pick::Helper => self.link.add_folder(folder),
+                    Pick::Talk => self.link.set_talk_folder(Some(folder)),
+                    // On the PC with the taskmaster each of the two is a tick of its own; on the other one choosing it is the yes.
+                    Pick::Notes => {
+                        let was = self.link.notes();
+                        let new = was.folder.is_none() && self.link.here();
+                        self.link.set_notes(Notes { folder: Some(folder), tasks: was.tasks || new, mine: was.mine || new });
+                    }
+                }
             }
         }
         if !self.window {
@@ -326,10 +341,12 @@ impl Together {
                 shown.on_hover_text(f.display().to_string());
             }
             if ui.button(format!("{I_FOLDER} Choose…")).clicked() {
-                self.pick(ui.ctx(), false);
+                self.pick(ui.ctx(), Pick::Talk);
             }
         });
         ui.weak("Only needed on the PC where the taskmaster works.");
+        ui.separator();
+        self.notes(ui, name);
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Switch the link off").on_hover_text("Nothing goes in or out until you switch it on again").clicked() {
@@ -339,9 +356,47 @@ impl Together {
         });
     }
 
+    /// The folder in which the game keeps notes and tasks, and what of it goes over.
+    fn notes(&mut self, ui: &mut Ui, name: &str) {
+        let mut notes = self.link.notes();
+        let was = notes.clone();
+        ui.horizontal(|ui| {
+            ui.label("The game's notes:");
+            match &notes.folder {
+                Some(f) => {
+                    let short = f.file_name().map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into());
+                    ui.weak(short).on_hover_text(f.display().to_string());
+                }
+                None => {
+                    ui.weak("not shared");
+                }
+            }
+            if ui.button(format!("{I_FOLDER} Choose…")).clicked() {
+                self.pick(ui.ctx(), Pick::Notes);
+            }
+            if notes.folder.is_some() && ui.button("Stop").on_hover_text("Nothing comes and nothing goes. What is there stays").clicked() {
+                notes = Notes::default();
+            }
+        });
+        if notes.folder.is_some() {
+            let tasks = if self.link.here() { format!("Take the tasks and questions from {name}") } else { format!("Send the tasks and questions to {name}") };
+            ui.checkbox(&mut notes.tasks, tasks);
+            ui.checkbox(&mut notes.mine, format!("Send what is written on this PC to {name}, with its pictures"));
+            let left = self.link.notes_to_come();
+            if left > 0 {
+                ui.weak(format!("{left} {} still to come from {name}", if left == 1 { "file" } else { "files" }));
+            }
+        } else {
+            ui.weak("Choose the folder, and both of you see the same tasks, also when each plays alone.");
+        }
+        if notes != was {
+            self.link.set_notes(notes);
+        }
+    }
+
     fn help(&mut self, what: Do, ctx: &egui::Context) {
         match what {
-            Do::ChooseFolder => self.pick(ctx, true),
+            Do::ChooseFolder => self.pick(ctx, Pick::Helper),
             Do::RemoveFolder(name) => self.link.remove_folder(&name),
             Do::Allow(test) => self.link.allow_test(&test),
             Do::TakeBack(name) => self.link.forget_test(&name),
@@ -360,20 +415,29 @@ impl Together {
         new
     }
 
-    fn pick(&mut self, ctx: &egui::Context, helper: bool) {
+    fn pick(&mut self, ctx: &egui::Context, pick: Pick) {
         if self.folder.is_some() {
             return;
         }
         let (tx, rx) = channel();
-        let (ctx, start) = (ctx.clone(), self.link.talk_folder().filter(|_| !helper));
+        let start = match pick {
+            Pick::Helper => None,
+            Pick::Talk => self.link.talk_folder(),
+            Pick::Notes => self.link.notes().folder.or_else(|| self.link.talk_folder()),
+        };
+        let ctx = ctx.clone();
         // On its own thread, so the terminals stay live while the dialog is open.
         std::thread::spawn(move || {
-            let title = if helper { "A folder the other PC may bring up to date" } else { "The folder with chat.json and said.json" };
+            let title = match pick {
+                Pick::Helper => "A folder the other PC may bring up to date",
+                Pick::Talk => "The folder with chat.json and said.json",
+                Pick::Notes => "The folder in which the game keeps its notes",
+            };
             let dialog = rfd::FileDialog::new().set_title(title);
             let _ = tx.send(if let Some(s) = start { dialog.set_directory(s) } else { dialog }.pick_folder());
             ctx.request_repaint();
         });
-        self.folder = Some((helper, rx));
+        self.folder = Some((pick, rx));
     }
 
     /// The conversation: the same one on both PCs and in the game.

@@ -97,6 +97,20 @@ fn check_path(path: &str) -> Check {
     }
 }
 
+/// A file's own name as people write it, with spaces and letters of every language, that leads nowhere else and that Windows reads as it stands.
+pub fn is_plain_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_lowercase();
+    let numbered = |s: &str| stem.strip_prefix(s).is_some_and(|n| n.chars().count() == 1 && n.chars().all(char::is_numeric));
+    let edge = |c: Option<char>| c.is_none_or(|c| c == ' ' || c == '.');
+    name.len() <= 200
+        && !edge(name.chars().next())
+        && !edge(name.chars().last())
+        && !name.chars().any(|c| c.is_control() || super::wire::steers(c) || super::wire::unseen(c) || "/\\:*?\"<>|".contains(c))
+        && !["con", "prn", "aux", "nul", "conin$", "conout$"].contains(&stem.as_str())
+        && !numbered("com")
+        && !numbered("lpt")
+}
+
 /// May this file be in a parcel?
 pub fn check_file(path: &str, size: u64) -> Check {
     check_path(path)?;

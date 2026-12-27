@@ -3,6 +3,7 @@
 use super::helper::{Ask, Folder, Helper, Outcome, Running, Test, Wish};
 use super::log::Log;
 use super::mailbox::{Answer, Mailbox, now};
+use super::notes::{self, Coming, Entry};
 use super::parcel::{Arriving, Parcel, hex, is_name};
 use super::settings::{Paired, Settings, write_whole};
 use super::talk;
@@ -10,6 +11,7 @@ use super::wire::{self, CHUNK, Frame, Message, Purpose, Reader, Screen, Spoken, 
 use super::{Shared, State, tools};
 use crate::restart::{Plan, Stage};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -44,6 +46,7 @@ pub enum Event {
     Say(String),
     Seen,
     Folder(Option<PathBuf>),
+    Notes(notes::Allowed),
     Panes,
     Watch,
     Screen(Screen, u32),
@@ -318,6 +321,34 @@ struct Sending {
     since: Instant,
 }
 
+/// The notes and tasks of both sides, see `notes.rs`.
+#[derive(Default)]
+struct Notes {
+    files: Option<notes::Files>,
+    /// What the other side knows of this one's, and when to look again.
+    told: Option<Vec<Entry>>,
+    next_look: Option<Instant>,
+    /// What the other side has, and which of it is still to come. None: to be found out.
+    theirs: Vec<Entry>,
+    wanted: Option<VecDeque<Entry>>,
+    asked: Option<(Entry, Instant)>,
+    coming: Option<Coming>,
+    /// What the other side has asked for, and what is on its way there.
+    asks: VecDeque<Entry>,
+    going: Option<(Vec<u8>, usize)>,
+}
+
+impl Notes {
+    /// The line is gone: whatever was on its way is asked for again.
+    fn stop(&mut self) {
+        *self = Self { files: self.files.take(), ..Self::default() };
+    }
+
+    fn to_come(&self) -> usize {
+        self.wanted.as_ref().map_or(0, VecDeque::len) + usize::from(self.asked.is_some())
+    }
+}
+
 pub struct Keeper {
     home: PathBuf,
     place: Place,
@@ -342,6 +373,7 @@ pub struct Keeper {
     sending: Option<Sending>,
     arriving: Option<Arriving>,
     files: Option<talk::Files>,
+    notes: Notes,
     round: u32,
     /// How many lines the other PC may say just now, and since when that is so.
     words: (u32, Instant),
@@ -391,6 +423,7 @@ impl Keeper {
             sending: None,
             arriving: None,
             files: None,
+            notes: Notes::default(),
             round: 0,
             words: (WORDS, now),
             wishes: Vec::new(),
@@ -412,7 +445,7 @@ impl Keeper {
     pub fn run(mut self, events: Receiver<Event>) {
         loop {
             self.tick();
-            let busy = matches!(self.sending, Some(Sending { stage: Leg::Streaming { .. }, .. }));
+            let busy = self.notes.going.is_some() || matches!(self.sending, Some(Sending { stage: Leg::Streaming { .. }, .. }));
             let mut next = match events.recv_timeout(Duration::from_millis(if busy { 0 } else { 100 })) {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -471,6 +504,8 @@ impl Keeper {
         put!(helper, self.helper());
         put!(restart, self.restart.as_ref().is_some_and(|p| p.stage == Stage::Wanted));
         put!(broken, self.broken);
+        put!(notes, self.settings.notes.clone());
+        put!(coming, self.notes.to_come());
         put!(jobs, self.mail.as_ref().map(Mailbox::list).unwrap_or_default());
         drop(board);
         if changed {
@@ -526,6 +561,7 @@ impl Keeper {
                 Err(e) => self.say_trouble(format!("The mailbox can't be opened: {e}")),
             }
         }
+        self.set_up_notes();
         self.find_restart();
         self.find_wishes();
         let folder = self.settings.talk_folder.clone().filter(|_| self.keeps_talk());
@@ -533,6 +569,91 @@ impl Keeper {
             self.files = folder.map(talk::Files::new);
             self.shared.board().talk.clear();
         }
+    }
+
+    // ---- Notes and tasks -------------------------------------------------------------------
+
+    fn set_up_notes(&mut self) {
+        let allowed = &self.settings.notes;
+        let new = self.settings.other.as_ref().filter(|_| allowed.folder.is_some());
+        let same = self.notes.files.as_ref().map(|f| (f.allowed(), f.other())) == new.map(|o| (allowed, o.name.as_str()));
+        if same {
+            return;
+        }
+        let record = self.home.join("mailbox/notes.json");
+        let files = new.map(|o| notes::Files::new(allowed.clone(), o.address.is_none(), &o.name, record));
+        // What the other side has told stays true, whatever is chosen here.
+        let theirs = std::mem::take(&mut self.notes.theirs);
+        // What is on its way is counted to its end.
+        let (going, coming, told) = (self.notes.going.take(), self.notes.coming.take().map(Coming::unwanted), self.notes.told.take());
+        self.notes = Notes { files, theirs, told, going, coming, ..Notes::default() };
+    }
+
+    /// Say what is here, if that has changed, and ask for the next thing that isn't.
+    fn look_after_notes(&mut self) {
+        if self.line.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if self.notes.next_look.is_none_or(|t| now >= t) {
+            self.notes.next_look = Some(now + 2 * LOOK);
+            let offers = self.notes.files.as_mut().map(notes::Files::offers).unwrap_or_default();
+            if self.notes.told.as_ref() != Some(&offers) {
+                // Nothing to say: then an older version over there isn't told anything either.
+                if self.notes.told.is_some() || !offers.is_empty() {
+                    self.send(&Message::Notes { files: offers.clone() });
+                }
+                self.notes.told = Some(offers);
+            }
+            if self.notes.asked.as_ref().is_some_and(|(_, since)| since.elapsed() > PATIENCE) {
+                (self.notes.asked, self.notes.wanted) = (None, None);
+            }
+            // What couldn't be stored before is tried once more.
+            if self.notes.wanted.as_ref().is_some_and(VecDeque::is_empty) && self.notes.asked.is_none() {
+                self.notes.wanted = None;
+            }
+        }
+        self.ask_for_notes();
+        self.serve_notes();
+    }
+
+    fn ask_for_notes(&mut self) {
+        let Notes { files: Some(files), theirs, wanted, asked: None, coming: None, .. } = &mut self.notes else { return };
+        if let Some(entry) = wanted.get_or_insert_with(|| files.wants(theirs).into()).pop_front() {
+            self.notes.asked = Some((entry.clone(), Instant::now()));
+            self.send(&Message::Fetch { file: entry });
+        }
+    }
+
+    /// Begin to send what was asked for: one thing at a time, and never in the middle of a parcel's file.
+    fn serve_notes(&mut self) {
+        let parcel = matches!(self.sending, Some(Sending { stage: Leg::Streaming { .. }, .. }));
+        while !parcel && self.notes.going.is_none() {
+            let Some(file) = self.notes.asks.pop_front() else { return };
+            // Only what this side has offered itself.
+            let offered = self.notes.told.as_ref().is_some_and(|t| t.contains(&file));
+            match self.notes.files.as_ref().filter(|_| offered).and_then(|f| f.read(&file)) {
+                Some(bytes) => {
+                    self.send(&Message::Bring { file });
+                    self.notes.going = Some((bytes, 0)).filter(|(b, _)| !b.is_empty());
+                }
+                None => {
+                    self.send(&Message::Gone { file });
+                    self.notes.next_look = None;
+                }
+            }
+        }
+    }
+
+    fn note_is_here(&mut self) {
+        let Some(coming) = self.notes.coming.take_if(|c| c.whole()) else { return };
+        if coming.wanted {
+            self.notes.asked = None;
+            if let Some(Err(why)) = self.notes.files.as_mut().map(|f| f.store(&coming.entry, &coming.bytes)) {
+                self.log.add(&format!("{} from the other PC couldn't be stored: {why}", coming.entry.name));
+            }
+        }
+        self.ask_for_notes();
     }
 
     // ---- The helper ------------------------------------------------------------------------
@@ -766,6 +887,7 @@ impl Keeper {
         if let Some(lines) = self.files.as_mut().and_then(talk::Files::news) {
             self.new_talk(lines);
         }
+        self.look_after_notes();
         self.offered = if self.takes_jobs() { self.settings.helper.offered() } else { Vec::new() };
         self.help();
         let free = self.line.is_some() && self.sending.is_none();
@@ -884,6 +1006,12 @@ impl Keeper {
                 self.settings.talk_folder = folder;
                 self.save();
                 self.set_up();
+                self.next_look = Instant::now();
+            }
+            Event::Notes(notes) => {
+                self.settings.notes = notes;
+                self.save();
+                self.set_up_notes();
                 self.next_look = Instant::now();
             }
             Event::Panes => {
@@ -1224,6 +1352,7 @@ impl Keeper {
     fn hang_up(&mut self) {
         self.line = None;
         self.sending = None;
+        self.notes.stop();
         self.can = Value::Null;
         if let Some(arriving) = self.arriving.take() {
             arriving.give_up();
@@ -1364,6 +1493,28 @@ impl Keeper {
                 self.shared.ctx.request_repaint();
             }
             Message::Screen(screen) => self.screen(screen),
+            Message::Notes { mut files } => {
+                files.truncate(2 * 2000 + 20);
+                self.notes.theirs = files;
+                self.notes.wanted = None;
+                self.ask_for_notes();
+            }
+            Message::Fetch { file } => {
+                if self.notes.asks.len() < 50 {
+                    self.notes.asks.push_back(file);
+                }
+                self.serve_notes();
+            }
+            Message::Bring { file } => {
+                let wanted = self.notes.asked.as_ref().is_some_and(|(asked, _)| *asked == file);
+                self.notes.coming = Some(Coming::new(file, wanted));
+                self.note_is_here();
+            }
+            Message::Gone { file } => {
+                if self.notes.asked.take_if(|(asked, _)| *asked == file).is_some() {
+                    self.ask_for_notes();
+                }
+            }
             Message::Can { .. } | Message::Talk { .. } | Message::Hello { .. } | Message::Here | Message::Key { .. } | Message::Kept { .. } | Message::Unknown => {}
         }
     }
@@ -1421,6 +1572,12 @@ impl Keeper {
 
     /// A piece of a file. Pieces of something that was refused halfway come to nothing.
     fn data(&mut self, bytes: &[u8]) {
+        if let Some(coming) = &mut self.notes.coming {
+            if !coming.take(bytes) {
+                return self.lost("more came than was said");
+            }
+            return self.note_is_here();
+        }
         let Some(arriving) = &mut self.arriving else { return };
         match arriving.take(bytes) {
             Ok(()) if arriving.whole() => self.arrived(),
@@ -1473,6 +1630,22 @@ impl Keeper {
 
     /// Send the next piece, if something is on its way.
     fn stream(&mut self) {
+        if let (Some(line), Some((bytes, at))) = (&mut self.line, &mut self.notes.going) {
+            let end = bytes.len().min(*at + CHUNK);
+            let result = line.data(&bytes[*at..end]);
+            *at = end;
+            let done = end == bytes.len();
+            self.last_sent = Instant::now();
+            if done {
+                self.notes.going = None;
+            }
+            match result {
+                Err(e) => self.lost(&e.to_string()),
+                Ok(()) if done => self.serve_notes(),
+                Ok(()) => {}
+            }
+            return;
+        }
         let (Some(line), Some(sending)) = (&mut self.line, &mut self.sending) else { return };
         let Leg::Streaming { index, file, left } = &mut sending.stage else { return };
         let mut piece = vec![0; CHUNK.min(usize::try_from(*left).unwrap_or(CHUNK))];

@@ -920,3 +920,138 @@ fn an_update_only_goes_forward_and_leaves_ones_own_work_alone() {
     }
     assert_eq!((std::fs::read_to_string(room.at("changed/a.txt")).unwrap(), git("split", &["rev-parse", "HEAD"])), ("mine".into(), before));
 }
+
+/// `one` leads: it has the tasks. Both share the folder `<pc>/notes`.
+fn with_notes(room: &Room, port: u16) {
+    room.paired(port);
+    for pc in ["one", "two"] {
+        std::fs::create_dir_all(room.at(pc).join("notes")).unwrap();
+        let mut s = room.settings(pc);
+        s.notes = Notes { folder: Some(room.at(pc).join("notes")), tasks: true, mine: true };
+        s.save(&room.at(pc)).unwrap();
+    }
+}
+
+#[test]
+fn notes_and_tasks_are_the_same_on_both_sides() {
+    let room = Room::new("notes");
+    with_notes(&room, room.port);
+    let (picture, photo) = (vec![7u8; 700_000], vec![9u8; 150_000]);
+    std::fs::write(room.at("one/notes/a hat.png"), &picture).unwrap();
+    std::fs::write(room.at("one/notes/board.json"), json!({"tasks": [{"id": "t1", "after": "a hat.png"}]}).to_string()).unwrap();
+    std::fs::write(room.at("one/notes/feedback.json"), json!([{"text": "one's"}]).to_string()).unwrap();
+    // What two has written while it was alone.
+    std::fs::write(room.at("two/notes/2 two.jpg"), &photo).unwrap();
+    std::fs::write(room.at("two/notes/feedback.json"), json!([{"text": "two's", "picture": "2 two.jpg"}]).to_string()).unwrap();
+    let (one, two) = (room.start("one"), room.start("two"));
+    let read = |p: &str| std::fs::read(room.at(p)).unwrap_or_default();
+    wait("the task's picture", || read("two/notes/a hat.png") == picture);
+    wait("the tasks", || room.json("two/notes/board.json")["tasks"][0]["id"] == "t1");
+    wait("two's picture", || read("one/notes/from two/2 two.jpg") == photo);
+    wait("two's note", || room.json("one/notes/from two/feedback.json")[0]["text"] == "two's");
+    wait("one's note", || room.json("two/notes/from one/feedback.json")[0]["text"] == "one's");
+    assert_eq!((room.json("one/notes/feedback.json")[0]["text"].clone(), room.json("two/notes/feedback.json")[0]["text"].clone()), (json!("one's"), json!("two's")));
+    wait("nothing left", || one.notes_to_come() == 0 && two.notes_to_come() == 0);
+
+    // Something new, beside a job on its way: neither gets into the other.
+    let id = "one-20261227-150000-abcd";
+    let big: Vec<u8> = (0..500_000u32).flat_map(|i| i.to_le_bytes()).collect();
+    let files: [(&str, &[u8]); 1] = [("files/big.log", &big)];
+    put(&room, "one", &job(id, &files), &files);
+    for n in 0..12 {
+        std::fs::write(room.at(&format!("one/notes/p{n}.png")), vec![n as u8; 200_000 + n]).unwrap();
+        std::fs::write(room.at("one/notes/questions.json"), json!({"questions": [], "seen": (0..=n).map(|i| format!("p{i}.png")).collect::<Vec<_>>()}).to_string()).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    wait("the job", || room.at("two/mailbox/in").join(id).is_dir());
+    assert_eq!(read(&format!("two/mailbox/in/{id}/files/big.log")), big);
+    wait("every picture", || (0..12).all(|n| read(&format!("two/notes/p{n}.png")) == vec![n as u8; 200_000 + n]));
+    wait("the questions", || room.json("two/notes/questions.json")["seen"].as_array().is_some_and(|a| a.len() == 12));
+
+    // One stops sending its own notes, and two takes no more tasks. What is there stays.
+    one.set_notes(Notes { mine: false, ..one.notes() });
+    two.set_notes(Notes { tasks: false, ..two.notes() });
+    wait("chosen", || !one.notes().mine && !two.notes().tasks);
+    std::fs::write(room.at("one/notes/feedback.json"), json!([{"text": "one's secret"}]).to_string()).unwrap();
+    std::fs::write(room.at("one/notes/board.json"), json!({"tasks": []}).to_string()).unwrap();
+    std::fs::write(room.at("two/notes/answers.json"), json!({"answers": []}).to_string()).unwrap();
+    wait("two's answers", || room.json("one/notes/from two/answers.json")["answers"].is_array());
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(room.json("two/notes/from one/feedback.json")[0]["text"], "one's");
+    assert_eq!(room.json("two/notes/board.json")["tasks"][0]["id"], "t1");
+    assert!(names(&room.at("one/notes")).iter().chain(&names(&room.at("two/notes"))).all(|n| !n.ends_with(".part")));
+    assert_eq!(room.settings("one").notes, one.notes(), "it is remembered");
+}
+
+#[test]
+fn a_line_that_is_cut_loses_no_note() {
+    let room = Room::new("notes-cut");
+    let between = room.port + 10_000;
+    with_notes(&room, between);
+    let pictures: Vec<Vec<u8>> = (0..8u8).map(|n| vec![n; 90_000 + usize::from(n)]).collect();
+    for (n, p) in pictures.iter().enumerate() {
+        std::fs::write(room.at(&format!("two/notes/p{n}.jpg")), p).unwrap();
+    }
+    std::fs::write(room.at("two/notes/feedback.json"), json!((0..8).map(|n| format!("p{n}.jpg")).collect::<Vec<_>>()).to_string()).unwrap();
+    let stop = cutter(between, room.port, vec![3_000, 40_000, 130_000, 200_000, 95_000, 300_000]);
+    let (one, _two) = (room.start("one"), room.start("two"));
+    wait("the last of it, the text", || room.json("one/notes/from two/feedback.json").is_array());
+    for (n, p) in pictures.iter().enumerate() {
+        assert_eq!(&std::fs::read(room.at(&format!("one/notes/from two/p{n}.jpg"))).unwrap(), p);
+    }
+    wait("nothing left", || one.notes_to_come() == 0);
+    assert_eq!(names(&room.at("one/notes/from two")).len(), 9, "nothing half and nothing twice");
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn who_has_the_key_gets_and_leaves_only_notes() {
+    let room = Room::new("notes-liar");
+    with_notes(&room, 1);
+    std::fs::write(room.at("one/notes/feedback.json"), "[]").unwrap();
+    std::fs::write(room.at("one/notes/run.sav"), "a save").unwrap();
+    std::fs::write(room.at("one/notes/private.jpg"), "nobody names it").unwrap();
+    std::fs::write(room.at("one/secret.json"), "{}").unwrap();
+    let _one = room.start("one");
+    let (mut wire, mut reader) = room.liar();
+    let entry = |name: &str, bytes: &[u8], tasks| notes::Entry { name: name.into(), size: bytes.len() as u64, sha256: sum(bytes), tasks };
+    // Asked for what was never offered.
+    let bad = [entry("run.sav", b"a save", false), entry("private.jpg", b"nobody names it", false), entry("../secret.json", b"{}", false), entry("feedback.json", b"[]", true)];
+    for file in &bad {
+        wire.send(&Message::Fetch { file: file.clone() }).unwrap();
+    }
+    wire.send(&Message::Fetch { file: entry("feedback.json", b"[]", false) }).unwrap();
+    // Offered: names that lead elsewhere, tasks for the PC that leads, too much, something different from what is said, and one good file.
+    let good = entry("said.json", b"{\"said\":[]}", false);
+    let other = entry("answers.json", b"{}", false);
+    wire.send(&Message::Notes { files: vec![
+        entry("../../evil.jpg", b"x", false), entry("evil.exe", b"x", false), entry("board.json", b"{}", true), entry("hat.png", b"x", true),
+        notes::Entry { size: 9 << 20, ..entry("large.jpg", b"x", false) }, other.clone(), good.clone(),
+    ] }).unwrap();
+    // Sent without being asked: counted off.
+    wire.send(&Message::Bring { file: entry("replies.json", b"[1]", false) }).unwrap();
+    wire.data(b"[1]").unwrap();
+    let (mut gone, mut brought, mut asked) = (Vec::new(), Vec::new(), Vec::new());
+    let until_ = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until_ && !(room.at("one/notes/from two/said.json").exists() && gone.len() == 4 && !brought.is_empty()) {
+        match reader.hear().unwrap() {
+            Frame::Message(Message::Gone { file }) => gone.push(file),
+            Frame::Message(Message::Bring { file }) => brought.push(file.name),
+            Frame::Message(Message::Fetch { file }) => {
+                asked.push(file.name.clone());
+                let bytes: &[u8] = if file == good { b"{\"said\":[]}" } else { b"[]" };
+                wire.send(&Message::Bring { file }).unwrap();
+                wire.data(bytes).unwrap();
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(gone, bad);
+    assert_eq!(brought, ["feedback.json"]);
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked, ["answers.json", "said.json"]);
+    assert_eq!(names(&room.at("one/notes/from two")), ["said.json"]);
+    assert_eq!(names(&room.at("one/notes")), ["feedback.json", "from two", "private.jpg", "run.sav"]);
+}

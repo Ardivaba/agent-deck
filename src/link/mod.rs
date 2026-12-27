@@ -10,6 +10,7 @@ pub mod helper;
 mod keeper;
 pub(crate) mod log;
 pub mod mailbox;
+pub mod notes;
 pub mod parcel;
 pub mod settings;
 mod talk;
@@ -20,6 +21,7 @@ pub mod wire;
 
 pub use helper::{Helper, Test};
 pub use mailbox::Job;
+pub use notes::Allowed as Notes;
 pub use wire::{Card, Screen, Spoken};
 
 use eframe::egui;
@@ -63,6 +65,9 @@ struct Board {
     restart: bool,
     leave: bool,
     broken: Option<Instant>,
+    notes: Notes,
+    /// Files of the other PC's notes and tasks that are still to come.
+    coming: usize,
     /// What this PC shows, and which of it the other one has open, each with its round.
     mine: Vec<Card>,
     watched: Vec<(u64, u32)>,
@@ -205,6 +210,20 @@ impl Link {
 
     pub fn set_talk_folder(&self, folder: Option<PathBuf>) {
         self.order(Event::Folder(folder));
+    }
+
+    /// The folder with a game's notes and tasks, and what of it goes to the other PC. Only the window sets it.
+    pub fn notes(&self) -> Notes {
+        self.shared.board().notes.clone()
+    }
+
+    pub fn set_notes(&self, notes: Notes) {
+        self.order(Event::Notes(notes));
+    }
+
+    /// How many of the other PC's files are still to come.
+    pub fn notes_to_come(&self) -> usize {
+        self.shared.board().coming
     }
 
     pub fn jobs(&self) -> Vec<Job> {

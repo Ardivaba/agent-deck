@@ -4,6 +4,7 @@
 //! pairing the secret comes from a short code, afterwards it is a random key. Every frame is sealed with
 //! a counter that only grows, so a changed, repeated, missing or swapped frame ends the line.
 
+use super::notes::Entry;
 use crate::theme::Kind;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -77,7 +78,7 @@ pub fn steers(c: char) -> bool {
 }
 
 /// Letters nobody sees: two names could look alike with them.
-fn unseen(c: char) -> bool {
+pub fn unseen(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{115f}' | '\u{1160}' | '\u{3164}')
 }
 
@@ -118,6 +119,11 @@ pub enum Message {
     /// The panes of the other side that are open here. Only their screens are sent.
     Watch { panes: Vec<u64> },
     Screen(Screen),
+    /// The notes and tasks this side has. Then: one of them is asked for; it follows, in as many bytes; it has changed.
+    Notes { files: Vec<Entry> },
+    Fetch { file: Entry },
+    Bring { file: Entry },
+    Gone { file: Entry },
     #[serde(other)]
     Unknown,
 }

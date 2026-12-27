@@ -2,6 +2,7 @@
 //! Only the user changes it, in the window or by hand. No tool of the agents and no message reaches it.
 
 use super::helper::Allowed;
+use super::notes;
 use crate::theme::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -29,6 +30,8 @@ pub struct Settings {
     pub talk_seen: Option<String>,
     /// What the helper may do, on the PC that takes jobs.
     pub helper: Allowed,
+    /// The folder with a game's notes and tasks, and what of it goes to the other PC.
+    pub notes: notes::Allowed,
     /// What a newer version has written stays.
     #[serde(flatten)]
     pub rest: Map<String, Value>,
@@ -36,7 +39,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { on: false, name: String::new(), port: PORT, other: None, talk_folder: None, talk_seen: None, helper: Allowed::default(), rest: Map::new() }
+        Self { on: false, name: String::new(), port: PORT, other: None, talk_folder: None, talk_seen: None, helper: Allowed::default(), notes: notes::Allowed::default(), rest: Map::new() }
     }
 }
 

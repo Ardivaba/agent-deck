@@ -79,6 +79,13 @@ What goes over the link:
   typed in either window is added to `said.json`. It is never typed into a pane.
 - **Jobs and results.** A job says what somebody would like to have tried, a result says how it went. Both are
   folders in the mailbox (see below). They go one way each: the first PC gives out jobs, the other one answers.
+- **A game's notes and tasks,** if you choose the folder in which the game keeps them, on both PCs. The tasks, the
+  questions, the taskmaster's messages and the list of changes (`board.json`, `questions.json`, `chat.json`,
+  `changelog.json`) go from the first PC into the folder of the other one. What the players of a PC write
+  (`feedback.json`, `answers.json`, `replies.json`, `said.json`, `removed.json`) goes into `from <name>` in the folder
+  of the other PC, so no file has two writers. The pictures these files name go along; nothing else in the folder is
+  read, and nothing is ever deleted. Each of the two directions has a tick of its own in the link's window. While the
+  line is down everything waits, and goes later.
 - **Screens,** if you show them: see "Seeing each other's terminals".
 
 What can't go over it: keys and clicks, commands, settings, programs. There is no message for any of these, see
@@ -170,7 +177,8 @@ of its own with `AGENT_DECK_CONFIG`. It then uses 127.0.0.1 and nothing else.
 - `detach.rs`: lets the root `agent-deck.exe` be replaced while it runs
 - `ghost.rs`: the AI pointer
 - `control.rs`: MCP server, CLI and socket; the tools themselves run in `app.rs`
-- `link/`: the link with another PC. `wire.rs`: the encrypted line and all its messages; `keeper.rs`: pairing, the
+- `shown.rs`: the window around the app. When the graphics card is lost it opens a new one around the same panes.
+- `link/`: the link with another PC. `wire.rs`: the encrypted line and all its messages; `notes.rs`: a game's notes and tasks; `keeper.rs`: pairing, the
   line and the files, on a thread of its own; `parcel.rs`, `mailbox.rs`: jobs and results; `talk.rs`: the conversation
 - `resume.rs`: finds the agents' conversations on disk
 - `theme.rs`, `fonts.rs`: schemes, settings, fonts
