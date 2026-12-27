@@ -169,6 +169,8 @@ impl Session {
         let pid = pty.child_watcher().pid().map(|p| p.get());
         #[cfg(not(windows))]
         let pid = Some(pty.child().id());
+        #[cfg(windows)]
+        let pty = crate::flowing::Flowing::new(pty);
         let term_config = TermConfig { scrolling_history: 20_000, ..Default::default() };
         let dims = Size { cols: size.num_cols.into(), rows: size.num_lines.into() };
         let term = Arc::new(FairMutex::new(Term::new(term_config, &dims, listener.clone())));

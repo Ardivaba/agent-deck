@@ -23,6 +23,7 @@ snow = "0.10"
 socket2 = { version = "0.6.7", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+polling = "3.8"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

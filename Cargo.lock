@@ -181,6 +181,7 @@ dependencies = [
  "getrandom 0.4.4",
  "open",
  "pbkdf2",
+ "polling",
  "rfd",
  "serde",
  "serde_json",

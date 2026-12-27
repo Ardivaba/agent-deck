@@ -2,6 +2,8 @@ pub mod app;
 mod boxdraw;
 pub mod control;
 pub mod detach;
+#[cfg(windows)]
+pub mod flowing;
 mod fonts;
 mod ghost;
 pub mod helpers;
