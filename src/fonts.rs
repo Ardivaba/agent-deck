@@ -79,6 +79,12 @@ impl Fonts {
         Faces { regular: named("regular"), bold: named("bold"), wide: named("wide") }
     }
 
+    /// All of them once more, for a window that has none yet. (The same definitions again would change nothing.)
+    pub fn anew(&mut self, ctx: &Context) {
+        ctx.set_fonts(FontDefinitions::default());
+        self.installed.clear();
+    }
+
     /// Install newly wanted fonts. egui picks them up at the start of its next pass.
     pub fn sync(&mut self, ctx: &Context) {
         self.ready = self.installed.clone();

@@ -15,6 +15,7 @@ mod mirror;
 mod resume;
 pub mod restart;
 mod session;
+pub mod shown;
 mod theme;
 mod tied;
 mod together;

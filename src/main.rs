@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use agent_deck::{app, control, detach, helpers, restart};
+use agent_deck::{control, detach, helpers, restart, shown};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -57,23 +57,25 @@ fn run_window(dir: Option<PathBuf>, reopen: bool) -> Result<(), String> {
     let hidden = std::env::var_os("AGENT_DECK_PICTURE").is_some();
     #[cfg(not(debug_assertions))]
     let hidden = false;
-    // A picture is taken beside the screens, without getting in anybody's way.
-    let builder = egui::ViewportBuilder::default().with_active(!hidden);
-    let builder = if hidden { builder.with_position([-6000.0, 100.0]).with_taskbar(false) } else { builder };
-    let options = eframe::NativeOptions {
-        viewport: builder
-            .with_title("Agent Deck")
-            .with_app_id("agent-deck")
-            .with_icon(icon())
-            .with_inner_size([1400.0, 860.0])
-            .with_min_inner_size([480.0, 320.0]),
-        // Where the window stood is remembered beside the settings it was started with, so that a second one
-        // with settings of its own doesn't change the place of the first.
-        persistence_path: std::env::var_os("AGENT_DECK_CONFIG").map(|c| PathBuf::from(c).with_file_name("window.ron")),
-        ..Default::default()
+    // Asked for again when the window has to be opened anew.
+    let options = || {
+        // A picture is taken beside the screens, without getting in anybody's way.
+        let builder = egui::ViewportBuilder::default().with_active(!hidden);
+        let builder = if hidden { builder.with_position([-6000.0, 100.0]).with_taskbar(false) } else { builder };
+        eframe::NativeOptions {
+            viewport: builder
+                .with_title("Agent Deck")
+                .with_app_id("agent-deck")
+                .with_icon(icon())
+                .with_inner_size([1400.0, 860.0])
+                .with_min_inner_size([480.0, 320.0]),
+            // Where the window stood is remembered beside the settings it was started with, so that a second one
+            // with settings of its own doesn't change the place of the first.
+            persistence_path: std::env::var_os("AGENT_DECK_CONFIG").map(|c| PathBuf::from(c).with_file_name("window.ron")),
+            ..Default::default()
+        }
     };
-    eframe::run_native("agent-deck", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, dir, reopen)?))))
-        .map_err(|e| e.to_string())
+    shown::run(options, dir, reopen)
 }
 
 /// The window icon: a dark tile holding three colored panes.

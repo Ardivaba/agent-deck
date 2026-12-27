@@ -260,6 +260,12 @@ impl App {
         })
     }
 
+    /// The window was opened anew around this app: the new one has none of the letters yet.
+    pub fn moved(&mut self, ctx: &egui::Context) {
+        self.fonts.anew(ctx);
+        self.say("The graphics card was gone for a moment. The window was opened again");
+    }
+
     fn directory(&self) -> PathBuf {
         self.start_dir.clone().or_else(|| self.config.directory.clone()).unwrap_or_default()
     }

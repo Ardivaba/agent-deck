@@ -8,7 +8,7 @@
 
 pub mod helper;
 mod keeper;
-mod log;
+pub(crate) mod log;
 pub mod mailbox;
 pub mod parcel;
 pub mod settings;
