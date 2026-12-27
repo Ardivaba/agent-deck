@@ -116,4 +116,55 @@ mod tests {
             assert!(!alive(orphan), "but not without what it was tied to (closed: {close})");
         }
     }
+
+    /// With numbers Windows really gives out again. It starts hundreds of programs: `cargo test --lib tied -- --ignored`.
+    #[test]
+    #[ignore = "starts hundreds of programs"]
+    fn a_stranger_with_an_old_number_lives_on() {
+        // Strangers: each was started by a shell that has gone since, as a game is by its script.
+        let mut strangers = std::collections::HashMap::new();
+        for _ in 0..20 {
+            let mut shell = Command::new("powershell")
+                .args(["-NoProfile", "-Command", "(Start-Process ping -ArgumentList '-n','400','127.0.0.1' -WindowStyle Hidden -PassThru).Id"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let gone = shell.id();
+            let mut said = String::new();
+            std::io::Read::read_to_string(shell.stdout.as_mut().unwrap(), &mut said).unwrap();
+            shell.wait().unwrap();
+            strangers.insert(gone, said.trim().parse::<u32>().unwrap());
+        }
+        let everybody = |ids: &std::collections::HashMap<u32, u32>| ids.values().all(|p| alive(*p));
+        assert!(everybody(&strangers));
+        let mut met = 0;
+        let mut starts = 0;
+        while met < 3 && starts < 20_000 {
+            starts += 1;
+            // A shell with a child of its own.
+            let mut new = Command::new("cmd").args(["/c", "ping -n 400 127.0.0.1 >nul"]).stdin(Stdio::null()).spawn().unwrap();
+            let Some(stranger) = strangers.get(&new.id()) else {
+                let tied = Tied::to(new.id());
+                drop(tied);
+                let _ = new.wait();
+                continue;
+            };
+            met += 1;
+            let tied = Tied::to(new.id()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let own = crate::restart::below(new.id());
+            assert!(!own.is_empty() && own.iter().all(|(p, _)| p != stranger), "its own child, and no stranger");
+            if met % 2 == 0 { tied.end() } else { drop(tied) }
+            new.wait().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(own.iter().all(|(p, _)| !alive(*p)), "its own child has ended with it");
+            assert!(alive(*stranger), "the stranger lives on");
+            println!("after {starts} starts: number {} came back; its old child {stranger} lives on, the new one's {own:?} ended", new.id());
+        }
+        let all = everybody(&strangers);
+        for p in strangers.values() {
+            let _ = Command::new("taskkill").args(["/F", "/PID", &p.to_string()]).output();
+        }
+        assert!(all && met == 3, "{met} numbers came back in {starts} starts");
+    }
 }
