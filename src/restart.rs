@@ -202,20 +202,27 @@ mod system {
 
     /// When a program was begun, in tenths of a microsecond.
     fn begun(pid: u32) -> Option<u64> {
-        with(pid, PROCESS_QUERY_LIMITED_INFORMATION, None, |h| {
-            let mut t = [windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
-            let [a, b, c, d] = &mut t;
-            // SAFETY: four places for four times, and an open handle.
-            let ok = unsafe { GetProcessTimes(h, a, b, c, d) } != 0;
-            ok.then(|| u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
-        })
+        // SAFETY: the handle is open.
+        with(pid, PROCESS_QUERY_LIMITED_INFORMATION, None, |h| unsafe { begun_of(h) })
+    }
+
+    /// The same of an open handle, which belongs to one program whatever becomes of its number.
+    ///
+    /// # Safety
+    /// The handle has to be open.
+    pub unsafe fn begun_of(h: HANDLE) -> Option<u64> {
+        let mut t = [windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        let [a, b, c, d] = &mut t;
+        // SAFETY: four places for four times, and an open handle.
+        let ok = unsafe { GetProcessTimes(h, a, b, c, d) } != 0;
+        ok.then(|| u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
     }
 
     /// Does an agent have something running in the background? What was begun with it are its own servers.
     pub fn agent_runs_something(pid: u32) -> bool {
         let all = programs();
         let Some(first) = begun(pid) else { return false };
-        let below = below_in(&all, pid);
+        let below = below_in(&all, pid, begun);
         let own = ["conhost.exe", "openconsole.exe", "agent-deck.exe", "deckctl.exe"];
         let named = |p: u32| all.iter().any(|(q, _, name)| *q == p && own.contains(&name.as_str()));
         // (test builds don't want to wait)
@@ -223,25 +230,35 @@ mod system {
         below.iter().any(|p| !named(*p) && begun(*p).is_some_and(|t| t > first + settled * 10_000_000))
     }
 
-    fn below_in(all: &[(u32, u32, String)], pid: u32) -> Vec<u32> {
+    /// Windows gives the numbers of programs out again, soon. One whose parent ended long ago still names its number, and would
+    /// count as the child of whoever has it now: this window itself is such a program, and so is a game that a script started. So a
+    /// child is only who is younger than its parent. Who can't be asked for its age isn't one.
+    pub(super) fn below_in(all: &[(u32, u32, String)], pid: u32, begun: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
         let mut below = vec![pid];
         let mut at = 0;
         while at < below.len() {
             let parent = below[at];
-            below.extend(all.iter().filter(|(p, up, _)| *up == parent && *p != parent && !below.contains(p)).map(|(p, ..)| *p).collect::<Vec<_>>());
             at += 1;
+            let Some(since) = begun(parent) else { continue };
+            let named = all.iter().filter(|(p, up, _)| *up == parent && *p != parent && !below.contains(p));
+            let own: Vec<u32> = named.filter(|(p, ..)| begun(*p).is_some_and(|t| t >= since)).map(|(p, ..)| *p).collect();
+            below.extend(own);
         }
         below.remove(0);
         below
     }
 
-    /// All programs a program has started, and they, as far as their parents are still there.
-    pub fn below(pid: u32) -> Vec<u32> {
-        below_in(&programs(), pid)
+    /// All programs a program has started, and they, as far as their parents are still there; and when each was begun.
+    pub fn below(pid: u32) -> Vec<(u32, u64)> {
+        let ages = std::cell::RefCell::new(std::collections::HashMap::new());
+        let all = below_in(&programs(), pid, |p| *ages.borrow_mut().entry(p).or_insert_with(|| begun(p)));
+        all.into_iter().filter_map(|p| Some((p, (*ages.borrow().get(&p)?)?))).collect()
     }
 
     pub fn runs_something(pid: u32) -> bool {
-        programs().iter().any(|(_, parent, name)| *parent == pid && name != "conhost.exe" && name != "openconsole.exe")
+        let all = programs();
+        let own = below_in(&all, pid, begun);
+        all.iter().any(|(p, parent, name)| *parent == pid && own.contains(p) && name != "conhost.exe" && name != "openconsole.exe")
     }
 }
 
@@ -270,6 +287,28 @@ mod system {
 
 /// Does a shell with this number run a program just now?
 #[cfg(windows)]
-pub use system::below;
+pub use system::{begun_of, below};
 pub use system::{agent_runs_something, runs_something};
 use system::{alive, end};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::system::below_in;
+
+    #[test]
+    fn a_number_given_out_again_makes_no_children() {
+        // A window (10) and a game (30) whose starters, 7 and 8, are gone for long; the game has a program of its own (31).
+        // Then a helper begins and gets the number 7, and what it starts gets the number 8.
+        let all: Vec<(u32, u32, String)> = [
+            (10, 7, "agent-deck.exe"), (30, 8, "game.exe"), (31, 30, "cache.exe"),
+            (7, 10, "claude.exe"), (8, 7, "node.exe"), (12, 8, "ping.exe"), (13, 12, "conhost.exe"), (14, 7, "no-age.exe"), (99, 5, "other.exe"),
+        ].map(|(p, up, name)| (p, up, name.to_owned())).into();
+        let begun = |p| [(10, 100), (30, 200), (31, 210), (7, 500), (8, 510), (12, 510), (13, 530), (99, 600)].iter().find(|(q, _)| *q == p).map(|(_, t)| *t);
+        assert_eq!(below_in(&all, 7, begun), [8, 12, 13]);
+        assert_eq!(below_in(&all, 30, begun), [31]);
+        // Everything the window has started, but not itself, round about by its own helper.
+        assert_eq!(below_in(&all, 10, begun), [7, 8, 12, 13]);
+        // Of a program that is gone nobody knows who its children were.
+        assert!(below_in(&all, 5, begun).is_empty());
+    }
+}

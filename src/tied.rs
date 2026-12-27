@@ -22,24 +22,30 @@ impl Tied {
             job
         };
         let tied = Self(job as isize);
-        let first = tied.take(pid);
-        // (what it had started before we were quick enough)
-        for p in crate::restart::below(pid) {
-            tied.take(p);
+        let first = tied.take(pid, None);
+        // What it had started before we were quick enough. From now on Windows itself adds what is started.
+        for (p, begun) in crate::restart::below(pid) {
+            tied.take(p, Some(begun));
         }
         first.then_some(tied)
     }
 
-    fn take(&self, pid: u32) -> bool {
+    /// `begun`: only the program that was begun then, and not who has its number by now.
+    fn take(&self, pid: u32, begun: Option<u64>) -> bool {
+        // This window would end with it.
+        if pid == std::process::id() {
+            return false;
+        }
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::{JobObjects::AssignProcessToJobObject, Threading::*};
         // SAFETY: the handle of the program is closed again here, ours is open.
         unsafe {
-            let program = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            let program = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if program.is_null() {
                 return false;
             }
-            let ok = AssignProcessToJobObject(self.0 as _, program) != 0;
+            let same = begun.is_none() || crate::restart::begun_of(program) == begun;
+            let ok = same && AssignProcessToJobObject(self.0 as _, program) != 0;
             CloseHandle(program);
             ok
         }
@@ -80,7 +86,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn alive(pid: u32) -> bool {
-        crate::restart::below(std::process::id()).contains(&pid) || {
+        crate::restart::below(std::process::id()).iter().any(|(p, _)| *p == pid) || {
             let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
         }
